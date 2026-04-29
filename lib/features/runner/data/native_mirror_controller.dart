@@ -134,8 +134,6 @@ class NativeMirrorController {
     'phone_mirror/native_mirror_callbacks',
   );
   static const platformViewType = 'phone_mirror/native_mirror_view';
-  static final StreamController<void> _detachedWindowClosedController =
-      StreamController<void>.broadcast();
   static final StreamController<NativeMirrorVideoConnection>
   _nativePreviewVideoConnectedController =
       StreamController<NativeMirrorVideoConnection>.broadcast();
@@ -145,11 +143,6 @@ class NativeMirrorController {
   static bool _callbacksInitialized = false;
 
   static bool get isSupported => Platform.isMacOS;
-
-  static Stream<void> get detachedWindowClosed {
-    _ensureCallbacksInitialized();
-    return _detachedWindowClosedController.stream;
-  }
 
   static Stream<NativeMirrorVideoConnection> get nativePreviewVideoConnected {
     _ensureCallbacksInitialized();
@@ -166,9 +159,6 @@ class NativeMirrorController {
     _callbacksInitialized = true;
     _callbacksChannel.setMethodCallHandler((call) async {
       switch (call.method) {
-        case 'detachedWindowClosed':
-          _detachedWindowClosedController.add(null);
-          return;
         case 'nativePreviewVideoConnected':
           final args = call.arguments;
           if (args is Map<Object?, Object?>) {
@@ -189,28 +179,10 @@ class NativeMirrorController {
     });
   }
 
-  Future<int> start({required String host, required int port}) async {
-    final textureId = await _channel.invokeMethod<int>('start', {
-      'host': host,
-      'port': port,
-    });
-    if (textureId == null) {
-      throw PlatformException(
-        code: 'texture_unavailable',
-        message: 'Native mirror texture was not created',
-      );
-    }
-    return textureId;
-  }
-
-  Future<void> stop(int textureId) async {
-    await _channel.invokeMethod<void>('stop', {'textureId': textureId});
-  }
-
-  Future<NativeMirrorStats> getStats(int textureId) async {
+  Future<NativeMirrorStats> getStats(int viewId) async {
     final stats = await _channel.invokeMethod<Map<Object?, Object?>>(
       'getStats',
-      {'textureId': textureId},
+      {'viewId': viewId},
     );
     if (stats == null) {
       throw PlatformException(
@@ -219,27 +191,5 @@ class NativeMirrorController {
       );
     }
     return NativeMirrorStats.fromMap(stats);
-  }
-
-  Future<void> showDetachedWindow({
-    required String host,
-    required int port,
-    required String backendName,
-    required String title,
-    required double rotationTurns,
-  }) async {
-    _ensureCallbacksInitialized();
-    await _channel.invokeMethod<void>('showDetachedWindow', {
-      'host': host,
-      'port': port,
-      'backendName': backendName,
-      'title': title,
-      'rawStream': true,
-      'rotationTurns': rotationTurns,
-    });
-  }
-
-  Future<void> closeDetachedWindow() async {
-    await _channel.invokeMethod<void>('closeDetachedWindow');
   }
 }

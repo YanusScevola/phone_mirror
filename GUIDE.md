@@ -4,11 +4,12 @@
 
 Phone Mirror is a desktop Flutter app for Android device mirroring. It uses ADB
 to discover devices and starts a live preview using the bundled scrcpy server.
-When low-latency preview is not available, the app automatically falls back to
-`screenrecord` and then to screenshot polling.
+The app opens directly into a minimal phone preview with only two controls:
+`Left` and `Right`. When low-latency preview is not available, it automatically
+falls back to `screenrecord` and then to screenshot polling.
 
 The current desktop targets are macOS, Windows, and Linux. macOS also includes a
-native direct renderer and a floating preview window.
+native direct renderer inside the main preview.
 
 ## Requirements
 
@@ -67,11 +68,9 @@ flutter run -d linux
 ## Using The App
 
 1. Launch Phone Mirror.
-2. Pick an available device from the left sidebar.
-3. Wait for the preview to start.
-4. Use the toolbar buttons to refresh, retry, rotate, or open the floating
-   preview when supported.
-5. Click, drag, scroll, and type into the preview to send input to the device.
+2. Wait for the first available ADB device to be selected automatically.
+3. Use `Left` and `Right` to rotate the phone preview.
+4. Click, drag, scroll, and type into the preview to send input to the device.
 
 Preview modes:
 
@@ -114,15 +113,15 @@ adb devices -l
 
 ### Preview does not start
 
-Try the retry button first. If the device encoder crashes, Phone Mirror should
-switch to `screenrecord` automatically. Some corporate devices and old Android
-builds restrict screen capture; in that case only screenshot fallback may work.
+Phone Mirror retries preview startup automatically. If the device encoder
+crashes, it should switch to `screenrecord`; some corporate devices and old
+Android builds restrict screen capture, so only screenshot fallback may work.
 
 ### Touch input is wrong after rotation
 
 Use the rotate buttons until the visual orientation matches the phone. If input
-still lands in the wrong place, retry the preview so the app can re-read the
-device screen size.
+still lands in the wrong place, disconnect and reconnect the device so the app
+can re-read the device screen size.
 
 ## Development Notes
 
@@ -131,12 +130,11 @@ Important project paths:
 - `lib/main.dart`: app bootstrap and theme.
 - `lib/features/mirror/presentation/phone_mirror_screen.dart`: main UI.
 - `lib/features/mirror/presentation/phone_mirror_controller.dart`: app state,
-  device selection, preview lifecycle, and input routing.
+  automatic device selection, preview lifecycle, and input routing.
 - `lib/features/runner/data/device_discovery.dart`: ADB device discovery.
 - `lib/features/runner/data/device_preview_service.dart`: scrcpy,
   `screenrecord`, screenshot fallback, and input injection.
-- `macos/Runner/MainFlutterWindow.swift`: macOS native renderer and floating
-  window integration.
+- `macos/Runner/MainFlutterWindow.swift`: macOS native renderer integration.
 - `assets/third_party/scrcpy/`: bundled scrcpy server asset and notice.
 
 Run checks before pushing:

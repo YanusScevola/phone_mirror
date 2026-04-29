@@ -44,8 +44,6 @@ class PhoneMirrorState {
     this.devicePreviewUpdatedAt,
     this.devicePreviewRetryAttempt = 0,
     this.rotationTurns = 0,
-    this.isPreviewDetached = false,
-    this.messages = const [],
   });
 
   final List<ConnectedDevice> devices;
@@ -67,8 +65,6 @@ class PhoneMirrorState {
   final DateTime? devicePreviewUpdatedAt;
   final int devicePreviewRetryAttempt;
   final double rotationTurns;
-  final bool isPreviewDetached;
-  final List<String> messages;
 
   ConnectedDevice? get selectedDevice {
     final id = selectedDeviceId;
@@ -99,8 +95,6 @@ class PhoneMirrorState {
     Object? devicePreviewUpdatedAt = _unset,
     int? devicePreviewRetryAttempt,
     double? rotationTurns,
-    bool? isPreviewDetached,
-    List<String>? messages,
   }) {
     return PhoneMirrorState(
       devices: devices ?? this.devices,
@@ -150,15 +144,6 @@ class PhoneMirrorState {
       devicePreviewRetryAttempt:
           devicePreviewRetryAttempt ?? this.devicePreviewRetryAttempt,
       rotationTurns: rotationTurns ?? this.rotationTurns,
-      isPreviewDetached: isPreviewDetached ?? this.isPreviewDetached,
-      messages: messages ?? this.messages,
-    );
-  }
-
-  PhoneMirrorState addMessage(String message) {
-    final next = [...messages, message];
-    return copyWith(
-      messages: next.length > 80 ? next.sublist(next.length - 80) : next,
     );
   }
 }
@@ -171,11 +156,6 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
       (_) => refreshDevices(),
     );
     if (NativeMirrorController.isSupported) {
-      _detachedPreviewClosedSub = NativeMirrorController.detachedWindowClosed
-          .listen((_) {
-            state = state.copyWith(isPreviewDetached: false);
-            retryPreview();
-          });
       _nativePreviewVideoConnectedSub = NativeMirrorController
           .nativePreviewVideoConnected
           .listen((event) {
@@ -223,7 +203,7 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
 
   Timer? _devicePoller;
   Timer? _screenshotPreviewTimer;
-  StreamSubscription<void>? _detachedPreviewClosedSub;
+  Timer? _previewRetryTimer;
   StreamSubscription<NativeMirrorVideoConnection>?
   _nativePreviewVideoConnectedSub;
   StreamSubscription<NativeMirrorPointerEvent>? _nativePreviewPointerSub;
@@ -339,6 +319,7 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
         _syncPreviewPolling();
       }
     } catch (e) {
+      _cancelPreviewRetry();
       state = state.copyWith(
         devices: const [],
         isRefreshingDevices: false,
@@ -368,32 +349,8 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
     }
   }
 
-  void selectDevice(String id) {
-    _previewQualityProfile = DevicePreviewQualityProfile.quality;
-    _lastPreviewProfileChangeAt = null;
-    _clearPreviewAdbInputScreenSize();
-    state = state.copyWith(
-      selectedDeviceId: id,
-      devicePreviewMode: DevicePreviewMode.starting,
-      devicePreviewStreamUrl: null,
-      devicePreviewNativeHost: null,
-      devicePreviewNativePort: null,
-      devicePreviewBackendName: null,
-      devicePreviewRenderer: null,
-      devicePreviewAspectRatio: null,
-      devicePreviewVideoWidth: null,
-      devicePreviewVideoHeight: null,
-      selectedDevicePreviewBytes: null,
-      isRefreshingDevicePreview: false,
-      devicePreviewError: null,
-      devicePreviewUpdatedAt: null,
-      devicePreviewRetryAttempt: 0,
-      isPreviewDetached: false,
-    );
-    _syncPreviewPolling();
-  }
-
-  void retryPreview() {
+  void _retryPreview() {
+    _cancelPreviewRetry();
     final device = state.selectedDevice;
     if (device == null || !device.isAvailable) {
       unawaited(refreshDevices());
@@ -427,50 +384,6 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
 
   void rotateRight() {
     state = state.copyWith(rotationTurns: state.rotationTurns + 0.25);
-  }
-
-  Future<void> openFloatingPreview() async {
-    if (!NativeMirrorController.isSupported) {
-      state = state.addMessage('Floating preview is available on macOS only.');
-      return;
-    }
-    final host = state.devicePreviewNativeHost;
-    final port = state.devicePreviewNativePort;
-    if (host == null || port == null) {
-      state = state.addMessage(
-        'Float is available only while native preview is active.',
-      );
-      return;
-    }
-
-    final deviceLabel =
-        state.selectedDevice?.name ??
-        state.selectedDeviceId ??
-        'Device Preview';
-    try {
-      await NativeMirrorController().showDetachedWindow(
-        host: host,
-        port: port,
-        backendName: state.devicePreviewBackendName ?? 'scrcpy-native',
-        title: deviceLabel,
-        rotationTurns: state.rotationTurns,
-      );
-      state = state.copyWith(isPreviewDetached: true);
-    } on MissingPluginException {
-      state = state.addMessage(
-        'Floating preview requires a full macOS app restart after native changes.',
-      );
-    } catch (e) {
-      state = state.addMessage('Unable to open floating preview: $e');
-    }
-  }
-
-  Future<void> closeFloatingPreview() async {
-    if (!NativeMirrorController.isSupported) return;
-    try {
-      await NativeMirrorController().closeDetachedWindow();
-    } catch (_) {}
-    state = state.copyWith(isPreviewDetached: false);
   }
 
   Future<void> ensurePreviewControlConnected({String? host, int? port}) async {
@@ -594,7 +507,7 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
     if (device != null &&
         (state.devicePreviewBackendName?.startsWith('screenrecord') ?? false)) {
       final sessionId = _previewSessionId;
-      unawaited(_switchPreviewToScreenshotFallback(sessionId, device, message));
+      unawaited(_switchPreviewToScreenshotFallback(sessionId, device));
       return;
     }
 
@@ -631,9 +544,7 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
           videoWidth: videoWidth,
           videoHeight: videoHeight,
         );
-      } catch (e) {
-        state = state.addMessage('Preview touch handling failed: $e');
-      }
+      } catch (_) {}
     }();
     _previewPointerQueue = next;
     return next;
@@ -684,14 +595,9 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
   @override
   void dispose() {
     _devicePoller?.cancel();
-    _detachedPreviewClosedSub?.cancel();
+    _cancelPreviewRetry();
     _nativePreviewVideoConnectedSub?.cancel();
     _nativePreviewPointerSub?.cancel();
-    if (NativeMirrorController.isSupported) {
-      unawaited(
-        NativeMirrorController().closeDetachedWindow().catchError((_) {}),
-      );
-    }
     _stopPreviewPolling();
     super.dispose();
   }
@@ -724,6 +630,7 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
   }
 
   void _stopPreviewPolling() {
+    _cancelPreviewRetry();
     _previewSessionId++;
     _previewDeviceId = null;
     _previewDeviceTransportId = null;
@@ -757,6 +664,7 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
     required DevicePreviewRendererKind renderer,
     bool forceScreenrecord = false,
   }) async {
+    _cancelPreviewRetry();
     await _stopPreviewStream();
     if (_isPreviewSessionStale(sessionId, device.id)) return;
 
@@ -774,7 +682,6 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
       isRefreshingDevicePreview: true,
       devicePreviewError: null,
       devicePreviewUpdatedAt: null,
-      isPreviewDetached: false,
     );
 
     try {
@@ -829,11 +736,7 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
         return;
       }
       if (forceScreenrecord) {
-        await _switchPreviewToScreenshotFallback(
-          sessionId,
-          device,
-          'screenrecord preview failed: $e',
-        );
+        await _switchPreviewToScreenshotFallback(sessionId, device);
         return;
       }
       await _setPreviewUnavailable('Low-latency preview unavailable: $e');
@@ -845,14 +748,7 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
     ConnectedDevice device,
   ) async {
     if (_isPreviewSessionStale(sessionId, device.id)) return;
-    final firstFallbackForDevice = _screenrecordPreferredDeviceIds.add(
-      device.id,
-    );
-    if (firstFallbackForDevice) {
-      state = state.addMessage(
-        'Using screenrecord preview because this device crashes the low-latency encoder.',
-      );
-    }
+    _screenrecordPreferredDeviceIds.add(device.id);
     await _startStreamingPreview(
       sessionId,
       device,
@@ -864,12 +760,8 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
   Future<void> _switchPreviewToScreenshotFallback(
     int sessionId,
     ConnectedDevice device,
-    String message,
   ) async {
     if (_isPreviewSessionStale(sessionId, device.id)) return;
-    state = state.addMessage(
-      'Low-latency preview failed; switching to screenshot fallback: $message',
-    );
     await _startScreenshotPreviewFallback(sessionId, device);
   }
 
@@ -891,7 +783,6 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
       devicePreviewRenderer: DevicePreviewRendererKind.screenshotFallback,
       isRefreshingDevicePreview: state.selectedDevicePreviewBytes == null,
       devicePreviewError: null,
-      isPreviewDetached: false,
     );
 
     await _captureScreenshotPreviewFrame(sessionId, device);
@@ -967,24 +858,40 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
 
   Future<void> _setPreviewUnavailable(String message) async {
     await _stopPreviewStream();
-    state = state
-        .addMessage(message)
-        .copyWith(
-          devicePreviewMode: DevicePreviewMode.unavailable,
-          devicePreviewStreamUrl: null,
-          devicePreviewNativeHost: null,
-          devicePreviewNativePort: null,
-          devicePreviewBackendName: null,
-          devicePreviewRenderer: null,
-          devicePreviewAspectRatio: null,
-          devicePreviewVideoWidth: null,
-          devicePreviewVideoHeight: null,
-          selectedDevicePreviewBytes: null,
-          isRefreshingDevicePreview: false,
-          devicePreviewError: message,
-          devicePreviewRetryAttempt: state.devicePreviewRetryAttempt + 1,
-          isPreviewDetached: false,
-        );
+    final nextRetryAttempt = state.devicePreviewRetryAttempt + 1;
+    final expectedDeviceId = state.selectedDeviceId;
+    state = state.copyWith(
+      devicePreviewMode: DevicePreviewMode.unavailable,
+      devicePreviewStreamUrl: null,
+      devicePreviewNativeHost: null,
+      devicePreviewNativePort: null,
+      devicePreviewBackendName: null,
+      devicePreviewRenderer: null,
+      devicePreviewAspectRatio: null,
+      devicePreviewVideoWidth: null,
+      devicePreviewVideoHeight: null,
+      selectedDevicePreviewBytes: null,
+      isRefreshingDevicePreview: false,
+      devicePreviewError: message,
+      devicePreviewRetryAttempt: nextRetryAttempt,
+    );
+    _schedulePreviewRetry(expectedDeviceId, nextRetryAttempt);
+  }
+
+  void _schedulePreviewRetry(String? expectedDeviceId, int attempt) {
+    if (expectedDeviceId == null) return;
+    _previewRetryTimer?.cancel();
+    final delaySeconds = min(20, max(2, attempt * 2));
+    _previewRetryTimer = Timer(Duration(seconds: delaySeconds), () {
+      _previewRetryTimer = null;
+      if (state.selectedDeviceId != expectedDeviceId) return;
+      _retryPreview();
+    });
+  }
+
+  void _cancelPreviewRetry() {
+    _previewRetryTimer?.cancel();
+    _previewRetryTimer = null;
   }
 
   Future<void> _stopPreviewStream() async {
@@ -1047,7 +954,7 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
         );
       } catch (e) {
         injectedWithControlSocket = false;
-        state = state.addMessage('Control touch injection failed: $e');
+        await session.disableControl();
       }
     }
 
@@ -1159,7 +1066,6 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
             );
             return;
           }
-          state = state.addMessage('ADB touch fallback failed: $e');
         }
     }
   }
@@ -1393,7 +1299,6 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
         );
         return;
       }
-      state = state.addMessage('ADB scroll fallback failed: $e');
     }
   }
 
@@ -1421,7 +1326,6 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
         isRefreshingDevicePreview: false,
         devicePreviewError: null,
         devicePreviewUpdatedAt: null,
-        isPreviewDetached: false,
       );
       _previewDeviceId = null;
       _previewDeviceTransportId = null;

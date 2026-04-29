@@ -1,10 +1,12 @@
 # Phone Mirror
 
-Desktop Flutter app for mirroring and controlling an Android device through ADB.
+Minimal desktop Flutter app for mirroring and controlling an Android device
+through ADB.
 
-The app discovers connected Android devices, starts a low-latency scrcpy-based
-preview when possible, and falls back to `screenrecord` or periodic screenshots
-when the device encoder is not stable.
+The app opens directly into a phone preview with only `Left` and `Right`
+rotation controls. It automatically picks the first available Android device,
+starts a low-latency scrcpy-based preview when possible, and falls back to
+`screenrecord` or periodic screenshots when the device encoder is not stable.
 
 ## Quick Start
 
