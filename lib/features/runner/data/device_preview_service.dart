@@ -1,0 +1,2062 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:developer' as developer;
+import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
+
+import 'package:flutter/services.dart';
+import 'package:path/path.dart' as p;
+
+import '../../../core/utils/platform_utils.dart';
+
+enum DevicePreviewRendererKind {
+  nativeDirect,
+  streamingPlayer,
+  screenshotFallback,
+}
+
+enum DevicePreviewQualityProfile { ultraFast, fast, balanced, quality }
+
+enum DevicePreviewPointerPhase { down, move, up, cancel }
+
+class DeviceScreenSize {
+  const DeviceScreenSize({required this.width, required this.height});
+
+  final int width;
+  final int height;
+}
+
+extension DevicePreviewQualityProfileX on DevicePreviewQualityProfile {
+  int get maxSize => switch (this) {
+    DevicePreviewQualityProfile.ultraFast => 360,
+    DevicePreviewQualityProfile.fast => 540,
+    DevicePreviewQualityProfile.balanced => 960,
+    DevicePreviewQualityProfile.quality => 1280,
+  };
+
+  int get videoBitRate => switch (this) {
+    DevicePreviewQualityProfile.ultraFast => 2000000,
+    DevicePreviewQualityProfile.fast => 4000000,
+    DevicePreviewQualityProfile.balanced => 12000000,
+    DevicePreviewQualityProfile.quality => 20000000,
+  };
+
+  int get maxFps => switch (this) {
+    DevicePreviewQualityProfile.ultraFast => 60,
+    DevicePreviewQualityProfile.fast => 60,
+    DevicePreviewQualityProfile.balanced => 60,
+    DevicePreviewQualityProfile.quality => 60,
+  };
+
+  String get label => switch (this) {
+    DevicePreviewQualityProfile.ultraFast => 'ultra',
+    DevicePreviewQualityProfile.fast => 'fast',
+    DevicePreviewQualityProfile.balanced => 'balanced',
+    DevicePreviewQualityProfile.quality => 'quality',
+  };
+
+  DevicePreviewQualityProfile? get fasterProfile => switch (this) {
+    DevicePreviewQualityProfile.ultraFast => null,
+    DevicePreviewQualityProfile.fast => DevicePreviewQualityProfile.ultraFast,
+    DevicePreviewQualityProfile.balanced => DevicePreviewQualityProfile.fast,
+    DevicePreviewQualityProfile.quality => DevicePreviewQualityProfile.balanced,
+  };
+}
+
+class DevicePreviewStreamSession {
+  DevicePreviewStreamSession._({
+    required this.uri,
+    required this.backendName,
+    required this.preferredRenderer,
+    required this.aspectRatio,
+    required this.videoWidth,
+    required this.videoHeight,
+    required this.adbInputScreenSize,
+    required Future<void> Function() stop,
+    required this.errors,
+    required String? controlHost,
+    required int? controlPort,
+    int? controlInputWidth,
+    int? controlInputHeight,
+    bool forceControlInputSize = false,
+    _ScrcpyControlClient? controlClient,
+    this.nativeStreamHost,
+    this.nativeStreamPort,
+  }) : _stop = stop,
+       _controlHost = controlHost,
+       _controlPort = controlPort,
+       _controlInputWidth = controlInputWidth,
+       _controlInputHeight = controlInputHeight,
+       _forceControlInputSize = forceControlInputSize,
+       _controlClient = controlClient;
+
+  final Uri? uri;
+  final String backendName;
+  final DevicePreviewRendererKind preferredRenderer;
+  final double? aspectRatio;
+  final int? videoWidth;
+  final int? videoHeight;
+  final DeviceScreenSize? adbInputScreenSize;
+  final Stream<String> errors;
+  final String? nativeStreamHost;
+  final int? nativeStreamPort;
+  final Future<void> Function() _stop;
+  final String? _controlHost;
+  final int? _controlPort;
+  final int? _controlInputWidth;
+  final int? _controlInputHeight;
+  final bool _forceControlInputSize;
+  _ScrcpyControlClient? _controlClient;
+  Future<_ScrcpyControlClient>? _controlClientConnecting;
+  String? _lastSyncedClipboardText;
+  bool _controlDisabled = false;
+
+  Future<void> stop() async {
+    await _controlClient?.close();
+    _controlClient = null;
+    _controlClientConnecting = null;
+    await _stop();
+  }
+
+  Future<void> ensureControlConnected({String? host, int? port}) async {
+    if (_controlDisabled || _controlHost == null || _controlPort == null) {
+      return;
+    }
+    if ((host != null && host != _controlHost) ||
+        (port != null && port != _controlPort)) {
+      return;
+    }
+    await _ensureControlClient();
+  }
+
+  Future<void> syncClipboardText(String? text) async {
+    if (_controlDisabled || _controlHost == null || _controlPort == null) {
+      return;
+    }
+    if (text == null || text.isEmpty || text == _lastSyncedClipboardText) {
+      return;
+    }
+    final client = await _ensureControlClient();
+    await client.setClipboard(text);
+    _lastSyncedClipboardText = text;
+  }
+
+  Future<bool> injectPointer({
+    required DevicePreviewPointerPhase phase,
+    required double normalizedX,
+    required double normalizedY,
+    required int videoWidth,
+    required int videoHeight,
+  }) async {
+    final controlWidth = _resolveControlInputDimension(
+      eventDimension: videoWidth,
+      fallbackDimension: _controlInputWidth,
+    );
+    final controlHeight = _resolveControlInputDimension(
+      eventDimension: videoHeight,
+      fallbackDimension: _controlInputHeight,
+    );
+
+    if (_controlDisabled ||
+        _controlHost == null ||
+        _controlPort == null ||
+        controlWidth <= 0 ||
+        controlHeight <= 0) {
+      return false;
+    }
+
+    try {
+      final client = await _ensureControlClient();
+      await client.injectTouch(
+        phase: phase,
+        normalizedX: normalizedX,
+        normalizedY: normalizedY,
+        videoWidth: controlWidth,
+        videoHeight: controlHeight,
+      );
+    } catch (_) {
+      await disableControl();
+      rethrow;
+    }
+    return true;
+  }
+
+  Future<bool> injectScroll({
+    required double normalizedX,
+    required double normalizedY,
+    required double hScroll,
+    required double vScroll,
+    required int videoWidth,
+    required int videoHeight,
+  }) async {
+    final controlWidth = _resolveControlInputDimension(
+      eventDimension: videoWidth,
+      fallbackDimension: _controlInputWidth,
+    );
+    final controlHeight = _resolveControlInputDimension(
+      eventDimension: videoHeight,
+      fallbackDimension: _controlInputHeight,
+    );
+
+    if (_controlDisabled ||
+        _controlHost == null ||
+        _controlPort == null ||
+        controlWidth <= 0 ||
+        controlHeight <= 0) {
+      return false;
+    }
+
+    try {
+      final client = await _ensureControlClient();
+      await client.injectScroll(
+        normalizedX: normalizedX,
+        normalizedY: normalizedY,
+        hScroll: hScroll,
+        vScroll: vScroll,
+        videoWidth: controlWidth,
+        videoHeight: controlHeight,
+      );
+    } catch (_) {
+      await disableControl();
+      rethrow;
+    }
+    return true;
+  }
+
+  Future<void> disableControl() async {
+    _controlDisabled = true;
+    final client = _controlClient;
+    _controlClient = null;
+    _controlClientConnecting = null;
+    await client?.close();
+  }
+
+  int _resolveControlInputDimension({
+    required int eventDimension,
+    required int? fallbackDimension,
+  }) {
+    if (_forceControlInputSize) {
+      return fallbackDimension ?? eventDimension;
+    }
+    return eventDimension > 0 ? eventDimension : fallbackDimension ?? 0;
+  }
+
+  Future<_ScrcpyControlClient> _ensureControlClient() {
+    final controlHost = _controlHost;
+    final controlPort = _controlPort;
+    if (_controlDisabled || controlHost == null || controlPort == null) {
+      return Future.error(StateError('Preview control socket is unavailable.'));
+    }
+
+    final client = _controlClient;
+    if (client != null) {
+      return Future.value(client);
+    }
+
+    final connecting = _controlClientConnecting;
+    if (connecting != null) {
+      return connecting;
+    }
+
+    final next = _ScrcpyControlClient.connect(controlHost, controlPort).then(
+      (client) {
+        if (_controlDisabled) {
+          _controlClientConnecting = null;
+          unawaited(client.close());
+          throw StateError('Preview control socket is unavailable.');
+        }
+        _controlClient = client;
+        _controlClientConnecting = null;
+        return client;
+      },
+      onError: (Object error, StackTrace stackTrace) {
+        _controlClientConnecting = null;
+        throw error;
+      },
+    );
+
+    _controlClientConnecting = next;
+    return next;
+  }
+}
+
+class _ScrcpyControlClient {
+  _ScrcpyControlClient._(this._socket, this._discardSub);
+
+  final Socket _socket;
+  final StreamSubscription<List<int>> _discardSub;
+  Future<void> _writeQueue = Future.value();
+
+  static const _typeInjectTouchEvent = 2;
+  static const _typeInjectScrollEvent = 3;
+  static const _typeSetClipboard = 9;
+  static const _pointerIdGenericFinger = 0xfffffffffffffffe;
+  static const _sequenceInvalid = 0xffffffffffffffff;
+  static const _maxClipboardTextBytes = (1 << 18) - 14;
+
+  static Future<_ScrcpyControlClient> connect(
+    String host,
+    int port, {
+    Duration timeout = const Duration(seconds: 5),
+  }) async {
+    final socket = await Socket.connect(host, port, timeout: timeout);
+    socket.setOption(SocketOption.tcpNoDelay, true);
+
+    final discardSub = socket.listen((_) {}, onError: (_) {});
+
+    return _ScrcpyControlClient._(socket, discardSub);
+  }
+
+  Future<void> close() async {
+    await _discardSub.cancel();
+    _socket.destroy();
+  }
+
+  Future<void> injectTouch({
+    required DevicePreviewPointerPhase phase,
+    required double normalizedX,
+    required double normalizedY,
+    required int videoWidth,
+    required int videoHeight,
+  }) {
+    final x = (normalizedX.clamp(0.0, 1.0) * (videoWidth - 1)).round().clamp(
+      0,
+      videoWidth - 1,
+    );
+    final y = (normalizedY.clamp(0.0, 1.0) * (videoHeight - 1)).round().clamp(
+      0,
+      videoHeight - 1,
+    );
+
+    final action = switch (phase) {
+      DevicePreviewPointerPhase.down => 0,
+      DevicePreviewPointerPhase.up => 1,
+      DevicePreviewPointerPhase.move => 2,
+      DevicePreviewPointerPhase.cancel => 3,
+    };
+
+    final pressure =
+        phase == DevicePreviewPointerPhase.up ||
+            phase == DevicePreviewPointerPhase.cancel
+        ? 0
+        : 0xffff;
+
+    final data = ByteData(32)
+      ..setUint8(0, _typeInjectTouchEvent)
+      ..setUint8(1, action)
+      ..setUint64(2, _pointerIdGenericFinger)
+      ..setInt32(10, x)
+      ..setInt32(14, y)
+      ..setUint16(18, videoWidth)
+      ..setUint16(20, videoHeight)
+      ..setUint16(22, pressure)
+      ..setUint32(24, 0)
+      ..setUint32(28, 0);
+
+    return _write(data.buffer.asUint8List());
+  }
+
+  Future<void> injectScroll({
+    required double normalizedX,
+    required double normalizedY,
+    required double hScroll,
+    required double vScroll,
+    required int videoWidth,
+    required int videoHeight,
+  }) {
+    final x = (normalizedX.clamp(0.0, 1.0) * (videoWidth - 1)).round().clamp(
+      0,
+      videoWidth - 1,
+    );
+    final y = (normalizedY.clamp(0.0, 1.0) * (videoHeight - 1)).round().clamp(
+      0,
+      videoHeight - 1,
+    );
+
+    final data = ByteData(21)
+      ..setUint8(0, _typeInjectScrollEvent)
+      ..setInt32(1, x)
+      ..setInt32(5, y)
+      ..setUint16(9, videoWidth)
+      ..setUint16(11, videoHeight)
+      ..setInt16(13, _scrollToI16FixedPoint(hScroll))
+      ..setInt16(15, _scrollToI16FixedPoint(vScroll))
+      ..setUint32(17, 0);
+
+    return _write(data.buffer.asUint8List());
+  }
+
+  Future<void> setClipboard(String text) {
+    final textBytes = _truncateUtf8(text, _maxClipboardTextBytes);
+    final data = ByteData(14 + textBytes.length)
+      ..setUint8(0, _typeSetClipboard)
+      ..setUint64(1, _sequenceInvalid)
+      ..setUint8(9, 0)
+      ..setUint32(10, textBytes.length);
+
+    data.buffer.asUint8List().setAll(14, textBytes);
+    return _write(data.buffer.asUint8List());
+  }
+
+  Future<void> _write(Uint8List data, {bool flush = true}) {
+    final write = _writeQueue.then((_) {
+      _socket.add(data);
+      if (flush) {
+        return _socket.flush();
+      }
+    });
+
+    _writeQueue = write.catchError((_) {});
+    return write;
+  }
+
+  static int _scrollToI16FixedPoint(double value) {
+    final normalized = ((value.isFinite ? value : 0.0) / 16)
+        .clamp(-1.0, 1.0)
+        .toDouble();
+    return (normalized * 32768).round().clamp(-32768, 32767).toInt();
+  }
+
+  Uint8List _truncateUtf8(String text, int maxBytes) {
+    final bytes = utf8.encode(text);
+    if (bytes.length <= maxBytes) {
+      return Uint8List.fromList(bytes);
+    }
+
+    final builder = BytesBuilder(copy: false);
+    for (final rune in text.runes) {
+      final next = utf8.encode(String.fromCharCode(rune));
+      if (builder.length + next.length > maxBytes) {
+        break;
+      }
+      builder.add(next);
+    }
+
+    return builder.takeBytes();
+  }
+}
+
+class DevicePreviewService {
+  const DevicePreviewService(this._paths);
+
+  final PlatformPaths _paths;
+
+  static const _scrcpyVersion = '3.3.4';
+  static const _scrcpyAssetPath =
+      'assets/third_party/scrcpy/scrcpy-server-v3.3.4.jar';
+  static const _scrcpyDevicePath =
+      '/data/local/tmp/phone-mirror-scrcpy-server-v3.3.4.jar';
+
+  static const _fallbackScreenrecordProfiles = <_ScreenrecordProfile>[
+    _ScreenrecordProfile(width: 720, height: 1280, bitRate: '4000000'),
+    _ScreenrecordProfile(width: 540, height: 960, bitRate: '2500000'),
+  ];
+
+  Future<DevicePreviewStreamSession> startStream(
+    String deviceId, {
+    int? transportId,
+    DevicePreviewQualityProfile profile = DevicePreviewQualityProfile.balanced,
+    DevicePreviewRendererKind preferredRenderer =
+        DevicePreviewRendererKind.streamingPlayer,
+    bool forceScreenrecord = false,
+    bool allowScreenrecordFallback = true,
+  }) async {
+    if (forceScreenrecord) {
+      return _startScreenrecordStream(
+        deviceId,
+        transportId: transportId,
+        preferredRenderer: preferredRenderer,
+      );
+    }
+
+    try {
+      return await _startScrcpyStream(
+        deviceId,
+        transportId: transportId,
+        profile: profile,
+        preferredRenderer: preferredRenderer,
+      );
+    } catch (e) {
+      if (allowScreenrecordFallback && isScrcpyEncoderCrash(e)) {
+        return _startScreenrecordStream(
+          deviceId,
+          transportId: transportId,
+          preferredRenderer: preferredRenderer,
+        );
+      }
+      rethrow;
+    }
+  }
+
+  static bool isScrcpyEncoderCrash(Object error) {
+    final message = error.toString().toLowerCase();
+    final hasEncoderContext =
+        message.contains('creating encoder by name') ||
+        message.contains('using video encoder') ||
+        message.contains('video encoder') ||
+        message.contains('video_encoder');
+    final hasNativeCrash =
+        message.contains('stack corruption detected') ||
+        message.contains('-fstack-protector') ||
+        message.contains('aborted');
+
+    return hasEncoderContext && hasNativeCrash;
+  }
+
+  Future<DevicePreviewStreamSession> _startScrcpyStream(
+    String deviceId, {
+    int? transportId,
+    required DevicePreviewQualityProfile profile,
+    required DevicePreviewRendererKind preferredRenderer,
+  }) async {
+    final adbPath = _adbPath;
+    final localJarPath = await _ensureScrcpyServerAsset();
+    final localPort = await _reserveTcpPort();
+    final scid = Random().nextInt(0x7fffffff);
+    final scidHex = scid.toRadixString(16).padLeft(8, '0');
+    final socketName = 'scrcpy_$scidHex';
+    final serverLogs = StringBuffer();
+    final errors = StreamController<String>.broadcast();
+
+    HttpServer? httpServer;
+    _BufferedSocketRelay? relay;
+    Socket? upstreamSocket;
+    Process? serverProcess;
+    StreamSubscription<String>? stdoutSub;
+    StreamSubscription<String>? stderrSub;
+    _ScrcpyControlClient? controlClient;
+    var stopped = false;
+
+    final screenSize = await _tryReadScreenSize(
+      deviceId,
+      transportId: transportId,
+    );
+
+    final maxVideoSize = Platform.isMacOS ? profile.maxSize : 720;
+    final streamSize = screenSize == null
+        ? null
+        : _scaledVideoSize(screenSize, maxLongSide: maxVideoSize);
+    final streamAspectRatio = streamSize == null
+        ? null
+        : streamSize.width / streamSize.height;
+
+    Future<void> cleanup() async {
+      stopped = true;
+
+      try {
+        await controlClient?.close();
+      } catch (_) {}
+
+      try {
+        await httpServer?.close(force: true);
+      } catch (_) {}
+
+      try {
+        await relay?.close();
+      } catch (_) {}
+
+      if (relay == null) {
+        try {
+          upstreamSocket?.destroy();
+        } catch (_) {}
+      }
+
+      try {
+        serverProcess?.kill(ProcessSignal.sigterm);
+      } catch (_) {}
+
+      try {
+        serverProcess?.kill(ProcessSignal.sigkill);
+      } catch (_) {}
+
+      await stdoutSub?.cancel();
+      await stderrSub?.cancel();
+
+      await _runAdb(
+        deviceId,
+        ['forward', '--remove', 'tcp:$localPort'],
+        transportId: transportId,
+        allowFailure: true,
+      );
+
+      await _runAdb(
+        deviceId,
+        ['shell', 'rm', '-f', _scrcpyDevicePath],
+        transportId: transportId,
+        allowFailure: true,
+      );
+
+      await errors.close();
+    }
+
+    final nativeDirect =
+        Platform.isMacOS &&
+        preferredRenderer == DevicePreviewRendererKind.nativeDirect;
+
+    try {
+      await _ensureDeviceAvailable(deviceId, transportId);
+
+      await _runAdb(deviceId, [
+        'push',
+        localJarPath,
+        _scrcpyDevicePath,
+      ], transportId: transportId);
+
+      await _runAdb(deviceId, [
+        'forward',
+        'tcp:$localPort',
+        'localabstract:$socketName',
+      ], transportId: transportId);
+
+      final serverArgs = [
+        ..._adbTargetArgs(deviceId, transportId),
+        'shell',
+        'CLASSPATH=$_scrcpyDevicePath',
+        'app_process',
+        '/',
+        'com.genymobile.scrcpy.Server',
+        _scrcpyVersion,
+        'scid=$scidHex',
+        'log_level=debug',
+        'tunnel_forward=true',
+        'audio=false',
+        'control=true',
+        'clipboard_autosync=false',
+        'cleanup=false',
+        'raw_stream=true',
+        if (nativeDirect) 'send_dummy_byte=true',
+        'video_codec=h264',
+        'max_size=${Platform.isMacOS ? profile.maxSize : 720}',
+        'video_bit_rate=${Platform.isMacOS ? profile.videoBitRate : 4000000}',
+        'max_fps=${Platform.isMacOS ? profile.maxFps : 60}',
+      ];
+
+      _debugLog('Starting scrcpy-server: $adbPath ${serverArgs.join(' ')}');
+      _debugLog(
+        'scrcpy startup renderer=$preferredRenderer rawStream=true control=true '
+        'port=$localPort socket=$socketName scidHex=$scidHex '
+        'profile=${profile.label}/${profile.maxSize}/${profile.videoBitRate}/${profile.maxFps}',
+      );
+
+      serverProcess = await Process.start(
+        adbPath,
+        serverArgs,
+        environment: _adbEnvironment,
+      );
+
+      stdoutSub = serverProcess.stdout
+          .transform(SystemEncoding().decoder)
+          .listen(serverLogs.write);
+
+      stderrSub = serverProcess.stderr
+          .transform(SystemEncoding().decoder)
+          .listen(serverLogs.write);
+
+      unawaited(
+        serverProcess.exitCode.then((exitCode) {
+          if (!stopped && !errors.isClosed) {
+            final details = serverLogs.toString().trim();
+            errors.add(
+              details.isEmpty
+                  ? 'scrcpy-server exited with code $exitCode.'
+                  : details,
+            );
+          }
+        }),
+      );
+    } catch (e) {
+      await cleanup();
+      throw ProcessException(adbPath, ['scrcpy preview'], e.toString());
+    }
+
+    try {
+      if (nativeDirect) {
+        return DevicePreviewStreamSession._(
+          uri: null,
+          backendName: 'scrcpy-native/${profile.label}',
+          preferredRenderer: preferredRenderer,
+          aspectRatio: streamAspectRatio,
+          videoWidth: streamSize?.width,
+          videoHeight: streamSize?.height,
+          adbInputScreenSize: screenSize,
+          nativeStreamHost: InternetAddress.loopbackIPv4.address,
+          nativeStreamPort: localPort,
+          errors: errors.stream,
+          controlHost: InternetAddress.loopbackIPv4.address,
+          controlPort: localPort,
+
+          // scrcpy video+control accepts input only for the current video size.
+          controlInputWidth: streamSize?.width,
+          controlInputHeight: streamSize?.height,
+
+          stop: cleanup,
+        );
+      }
+
+      upstreamSocket = await _connectForwardedSocket(
+        localPort,
+        serverProcess,
+        serverLogs,
+        preferredRenderer: preferredRenderer,
+        socketName: socketName,
+      );
+
+      controlClient = await _ScrcpyControlClient.connect(
+        InternetAddress.loopbackIPv4.address,
+        localPort,
+      );
+
+      relay = await _BufferedSocketRelay.bootstrap(
+        upstreamSocket,
+        minBytes: 4,
+        timeout: const Duration(seconds: 5),
+        onBootstrapFailure: () {
+          final details = serverLogs.toString().trim();
+          if (details.isNotEmpty) {
+            return 'scrcpy socket closed before first video packet. '
+                'renderer=$preferredRenderer rawStream=true '
+                'socket=$socketName port=$localPort logs=$details';
+          }
+
+          return 'scrcpy socket closed before first video packet. '
+              'renderer=$preferredRenderer rawStream=true '
+              'socket=$socketName port=$localPort';
+        },
+      );
+
+      httpServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      var servedRequest = false;
+
+      unawaited(
+        httpServer
+            .forEach((request) async {
+              try {
+                if (request.uri.path != '/preview.h264') {
+                  request.response.statusCode = HttpStatus.notFound;
+                  await request.response.close();
+                  return;
+                }
+
+                if (servedRequest) {
+                  request.response.statusCode = HttpStatus.conflict;
+                  await request.response.close();
+                  return;
+                }
+
+                servedRequest = true;
+
+                request.response.headers
+                  ..set(HttpHeaders.contentTypeHeader, 'video/h264')
+                  ..set(
+                    HttpHeaders.cacheControlHeader,
+                    'no-store, no-cache, must-revalidate',
+                  )
+                  ..set('X-Accel-Buffering', 'no');
+
+                request.response.bufferOutput = false;
+                await relay!.pipeTo(request.response);
+              } catch (e) {
+                try {
+                  await request.response.close();
+                } catch (_) {}
+
+                if (!stopped && !errors.isClosed) {
+                  errors.add('scrcpy player preview failed: $e');
+                }
+              }
+            })
+            .catchError((Object e) {
+              if (!stopped && !errors.isClosed) {
+                errors.add('scrcpy player server failed: $e');
+              }
+            }),
+      );
+
+      return DevicePreviewStreamSession._(
+        uri: Uri.parse(
+          'http://${httpServer.address.address}:${httpServer.port}/preview.h264',
+        ),
+        backendName: 'scrcpy-player/${profile.label}',
+        preferredRenderer: preferredRenderer,
+        aspectRatio: streamAspectRatio,
+        videoWidth: streamSize?.width,
+        videoHeight: streamSize?.height,
+        adbInputScreenSize: screenSize,
+        nativeStreamHost: null,
+        nativeStreamPort: null,
+        errors: errors.stream,
+        controlHost: InternetAddress.loopbackIPv4.address,
+        controlPort: localPort,
+        controlClient: controlClient,
+
+        // scrcpy video+control accepts input only for the current video size.
+        controlInputWidth: streamSize?.width,
+        controlInputHeight: streamSize?.height,
+
+        stop: cleanup,
+      );
+    } catch (e) {
+      await cleanup();
+      throw ProcessException(adbPath, [
+        'scrcpy preview',
+      ], 'scrcpy bootstrap failed: $e${_serverLogDetails(serverLogs)}');
+    }
+  }
+
+  Future<_ScrcpyControlHandle> _startScrcpyControlOnly(
+    String deviceId, {
+    int? transportId,
+  }) async {
+    final adbPath = _adbPath;
+    final localJarPath = await _ensureScrcpyServerAsset();
+    final localPort = await _reserveTcpPort();
+    final scid = Random().nextInt(0x7fffffff);
+    final scidHex = scid.toRadixString(16).padLeft(8, '0');
+    final socketName = 'scrcpy_control_$scidHex';
+    final serverLogs = StringBuffer();
+
+    Process? serverProcess;
+    StreamSubscription<String>? stdoutSub;
+    StreamSubscription<String>? stderrSub;
+    _ScrcpyControlClient? controlClient;
+    var stopped = false;
+
+    Future<void> cleanup() async {
+      stopped = true;
+
+      try {
+        await controlClient?.close();
+      } catch (_) {}
+
+      try {
+        serverProcess?.kill(ProcessSignal.sigterm);
+      } catch (_) {}
+
+      try {
+        serverProcess?.kill(ProcessSignal.sigkill);
+      } catch (_) {}
+
+      await stdoutSub?.cancel();
+      await stderrSub?.cancel();
+
+      await _runAdb(
+        deviceId,
+        ['forward', '--remove', 'tcp:$localPort'],
+        transportId: transportId,
+        allowFailure: true,
+      );
+    }
+
+    try {
+      await _ensureDeviceAvailable(deviceId, transportId);
+
+      await _runAdb(deviceId, [
+        'push',
+        localJarPath,
+        _scrcpyDevicePath,
+      ], transportId: transportId);
+
+      await _runAdb(deviceId, [
+        'forward',
+        'tcp:$localPort',
+        'localabstract:$socketName',
+      ], transportId: transportId);
+
+      final serverArgs = [
+        ..._adbTargetArgs(deviceId, transportId),
+        'shell',
+        'CLASSPATH=$_scrcpyDevicePath',
+        'app_process',
+        '/',
+        'com.genymobile.scrcpy.Server',
+        _scrcpyVersion,
+        'scid=$scidHex',
+        'log_level=debug',
+        'tunnel_forward=true',
+        'video=false',
+        'audio=false',
+        'control=true',
+        'clipboard_autosync=false',
+        'cleanup=false',
+      ];
+
+      _debugLog(
+        'Starting control-only scrcpy-server: $adbPath ${serverArgs.join(' ')}',
+      );
+
+      serverProcess = await Process.start(
+        adbPath,
+        serverArgs,
+        environment: _adbEnvironment,
+      );
+
+      stdoutSub = serverProcess.stdout
+          .transform(SystemEncoding().decoder)
+          .listen(serverLogs.write);
+
+      stderrSub = serverProcess.stderr
+          .transform(SystemEncoding().decoder)
+          .listen(serverLogs.write);
+
+      unawaited(
+        serverProcess.exitCode.then((exitCode) {
+          if (!stopped) {
+            _debugLog(
+              'control-only scrcpy-server exited with code $exitCode'
+              '${_serverLogDetails(serverLogs)}',
+            );
+          }
+        }),
+      );
+
+      controlClient = await _connectScrcpyControlClient(
+        localPort,
+        serverProcess,
+        serverLogs,
+        socketName: socketName,
+      );
+
+      return _ScrcpyControlHandle(
+        host: InternetAddress.loopbackIPv4.address,
+        port: localPort,
+        client: controlClient,
+        stop: cleanup,
+      );
+    } catch (e) {
+      await cleanup();
+      throw ProcessException(
+        adbPath,
+        ['scrcpy control preview'],
+        'scrcpy control bootstrap failed: $e${_serverLogDetails(serverLogs)}',
+      );
+    }
+  }
+
+  Future<DevicePreviewStreamSession> _startScreenrecordStream(
+    String deviceId, {
+    int? transportId,
+    required DevicePreviewRendererKind preferredRenderer,
+  }) {
+    final nativeDirect =
+        Platform.isMacOS &&
+        preferredRenderer == DevicePreviewRendererKind.nativeDirect;
+
+    if (nativeDirect) {
+      return _startNativeScreenrecordStream(deviceId, transportId: transportId);
+    }
+
+    return _startHttpScreenrecordStream(deviceId, transportId: transportId);
+  }
+
+  Future<DevicePreviewStreamSession> _startNativeScreenrecordStream(
+    String deviceId, {
+    int? transportId,
+  }) async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+
+    final controlScreenSize = await _tryReadScreenSize(
+      deviceId,
+      transportId: transportId,
+    );
+
+    final profiles = await _screenrecordProfiles(
+      deviceId,
+      transportId: transportId,
+      screenSize: controlScreenSize,
+    );
+
+    final primaryProfile = profiles.isEmpty ? null : profiles.first;
+
+    final errors = StreamController<String>.broadcast();
+    final activeProcesses = <Process>{};
+    final expectedStops = <Process>{};
+    final clients = <Socket>{};
+
+    StreamSubscription<Socket>? serverSub;
+    _ScrcpyControlHandle? controlHandle;
+    var stopped = false;
+
+    Future<void> stopProcess(Process process) async {
+      if (!activeProcesses.remove(process)) return;
+
+      expectedStops.add(process);
+
+      try {
+        process.kill(ProcessSignal.sigterm);
+      } catch (_) {}
+
+      try {
+        process.kill(ProcessSignal.sigkill);
+      } catch (_) {}
+    }
+
+    Future<void> stopClient(Socket client) async {
+      if (!clients.remove(client)) return;
+
+      try {
+        await client.close();
+      } catch (_) {
+        try {
+          client.destroy();
+        } catch (_) {}
+      }
+    }
+
+    Future<void> stop() async {
+      stopped = true;
+      await serverSub?.cancel();
+      await server.close();
+
+      for (final client in clients.toList()) {
+        await stopClient(client);
+      }
+
+      for (final process in activeProcesses.toList()) {
+        await stopProcess(process);
+      }
+
+      await controlHandle?.stop();
+      await errors.close();
+    }
+
+    Future<void> handleClient(Socket client) async {
+      clients.add(client);
+      client.setOption(SocketOption.tcpNoDelay, true);
+
+      var clientClosed = false;
+
+      unawaited(
+        client.done.whenComplete(() {
+          clientClosed = true;
+          clients.remove(client);
+
+          for (final process in activeProcesses.toList()) {
+            unawaited(stopProcess(process));
+          }
+        }),
+      );
+
+      try {
+        client.add(const [0]);
+        await client.flush();
+
+        while (!stopped && !clientClosed) {
+          var emittedFrameData = false;
+          var retryLowerResolution = false;
+          String? lastFailure;
+
+          for (final profile in profiles) {
+            if (stopped || clientClosed) return;
+
+            for (final process in activeProcesses.toList()) {
+              await stopProcess(process);
+            }
+
+            final process = await _startScreenrecord(
+              deviceId,
+              profile,
+              transportId: transportId,
+            );
+
+            activeProcesses.add(process);
+
+            final stderr = StringBuffer();
+
+            final stderrSub = process.stderr
+                .transform(SystemEncoding().decoder)
+                .listen(stderr.write);
+
+            final stdoutSub = process.stdout.listen(
+              (chunk) {
+                emittedFrameData = true;
+
+                try {
+                  client.add(chunk);
+                } catch (_) {
+                  clientClosed = true;
+                  unawaited(stopProcess(process));
+                }
+              },
+              onError: (Object e) {
+                if (!stopped && !errors.isClosed) {
+                  errors.add('screenrecord-native video stream failed: $e');
+                }
+              },
+              cancelOnError: true,
+            );
+
+            final exitCode = await process.exitCode;
+            activeProcesses.remove(process);
+
+            final wasExpectedStop = expectedStops.remove(process);
+
+            await stdoutSub.cancel();
+            await stderrSub.cancel();
+
+            if (stopped || clientClosed || wasExpectedStop) return;
+
+            if (emittedFrameData) {
+              await Future<void>.delayed(const Duration(milliseconds: 80));
+              break;
+            }
+
+            lastFailure = stderr.toString().trim();
+            retryLowerResolution = exitCode != 0;
+
+            if (!retryLowerResolution) break;
+          }
+
+          if (!emittedFrameData) {
+            if (!errors.isClosed) {
+              errors.add(
+                lastFailure == null || lastFailure.isEmpty
+                    ? 'ADB screenrecord did not produce a native video stream.'
+                    : 'ADB screenrecord failed: $lastFailure',
+              );
+            }
+            return;
+          }
+        }
+      } catch (e) {
+        if (!stopped && !errors.isClosed) {
+          errors.add('screenrecord-native preview failed: $e');
+        }
+      } finally {
+        await stopClient(client);
+      }
+    }
+
+    try {
+      controlHandle = await _startScrcpyControlOnly(
+        deviceId,
+        transportId: transportId,
+      );
+    } catch (e) {
+      _debugLog('screenrecord-native control socket unavailable: $e');
+    }
+
+    serverSub = server.listen(
+      (client) => unawaited(handleClient(client)),
+      onError: (Object e) {
+        if (!stopped && !errors.isClosed) {
+          errors.add('screenrecord-native server failed: $e');
+        }
+      },
+      cancelOnError: false,
+    );
+
+    return DevicePreviewStreamSession._(
+      uri: null,
+      preferredRenderer: DevicePreviewRendererKind.nativeDirect,
+      aspectRatio: primaryProfile == null
+          ? null
+          : primaryProfile.width / primaryProfile.height,
+      videoWidth: primaryProfile?.width,
+      videoHeight: primaryProfile?.height,
+      adbInputScreenSize: controlScreenSize,
+      backendName: controlHandle == null
+          ? 'screenrecord-native'
+          : 'screenrecord-native/control',
+      nativeStreamHost: server.address.address,
+      nativeStreamPort: server.port,
+      errors: errors.stream,
+      controlHost: controlHandle?.host,
+      controlPort: controlHandle?.port,
+      controlInputWidth: controlScreenSize?.width,
+      controlInputHeight: controlScreenSize?.height,
+      forceControlInputSize: true,
+      controlClient: controlHandle?.client,
+      stop: stop,
+    );
+  }
+
+  Future<DevicePreviewStreamSession> _startHttpScreenrecordStream(
+    String deviceId, {
+    int? transportId,
+  }) async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+
+    final inputScreenSize = await _tryReadScreenSize(
+      deviceId,
+      transportId: transportId,
+    );
+
+    final profiles = await _screenrecordProfiles(
+      deviceId,
+      transportId: transportId,
+      screenSize: inputScreenSize,
+    );
+
+    final primaryProfile = profiles.isEmpty ? null : profiles.first;
+
+    final errors = StreamController<String>.broadcast();
+    final activeProcesses = <Process>{};
+    final expectedStops = <Process>{};
+    var stopped = false;
+
+    Future<void> stopProcess(Process process) async {
+      if (!activeProcesses.remove(process)) return;
+
+      expectedStops.add(process);
+
+      try {
+        process.kill(ProcessSignal.sigterm);
+      } catch (_) {}
+
+      try {
+        process.kill(ProcessSignal.sigkill);
+      } catch (_) {}
+    }
+
+    Future<void> stop() async {
+      stopped = true;
+      await server.close(force: true);
+
+      for (final process in activeProcesses.toList()) {
+        await stopProcess(process);
+      }
+
+      await errors.close();
+    }
+
+    unawaited(
+      server
+          .forEach((request) async {
+            try {
+              if (request.uri.path != '/preview.h264') {
+                request.response.statusCode = HttpStatus.notFound;
+                await request.response.close();
+                return;
+              }
+
+              request.response.headers
+                ..set(HttpHeaders.contentTypeHeader, 'video/h264')
+                ..set(
+                  HttpHeaders.cacheControlHeader,
+                  'no-store, no-cache, must-revalidate',
+                )
+                ..set('X-Accel-Buffering', 'no');
+
+              request.response.bufferOutput = false;
+
+              var requestClosed = false;
+
+              unawaited(
+                request.response.done.whenComplete(() async {
+                  requestClosed = true;
+
+                  for (final process in activeProcesses.toList()) {
+                    await stopProcess(process);
+                  }
+                }),
+              );
+
+              while (!stopped && !requestClosed) {
+                var emittedFrameData = false;
+                var retryLowerResolution = false;
+                String? lastFailure;
+
+                for (final profile in profiles) {
+                  if (stopped || requestClosed) return;
+
+                  for (final process in activeProcesses.toList()) {
+                    await stopProcess(process);
+                  }
+
+                  final process = await _startScreenrecord(
+                    deviceId,
+                    profile,
+                    transportId: transportId,
+                  );
+
+                  activeProcesses.add(process);
+
+                  final stderr = StringBuffer();
+
+                  final stderrSub = process.stderr
+                      .transform(SystemEncoding().decoder)
+                      .listen(stderr.write);
+
+                  final stdoutSub = process.stdout.listen(
+                    (chunk) {
+                      emittedFrameData = true;
+
+                      try {
+                        request.response.add(chunk);
+                      } catch (_) {
+                        requestClosed = true;
+                        unawaited(stopProcess(process));
+                      }
+                    },
+                    onError: (Object e) {
+                      if (!stopped && !errors.isClosed) {
+                        errors.add('Video stream failed: $e');
+                      }
+                    },
+                    cancelOnError: true,
+                  );
+
+                  final exitCode = await process.exitCode;
+                  activeProcesses.remove(process);
+
+                  final wasExpectedStop = expectedStops.remove(process);
+
+                  await stdoutSub.cancel();
+                  await stderrSub.cancel();
+
+                  if (stopped || requestClosed || wasExpectedStop) return;
+
+                  if (emittedFrameData) {
+                    break;
+                  }
+
+                  lastFailure = stderr.toString().trim();
+                  retryLowerResolution = exitCode != 0;
+
+                  if (!retryLowerResolution) break;
+                }
+
+                if (!emittedFrameData) {
+                  if (!errors.isClosed) {
+                    errors.add(
+                      lastFailure == null || lastFailure.isEmpty
+                          ? 'ADB screenrecord did not produce a video stream.'
+                          : lastFailure,
+                    );
+                  }
+                  return;
+                }
+              }
+
+              try {
+                await request.response.close();
+              } catch (_) {}
+            } catch (e) {
+              try {
+                await request.response.close();
+              } catch (_) {}
+
+              if (!stopped && !errors.isClosed) {
+                errors.add('Preview stream failed: $e');
+              }
+            }
+          })
+          .catchError((Object e) {
+            if (!stopped && !errors.isClosed) {
+              errors.add('Preview server failed: $e');
+            }
+          }),
+    );
+
+    return DevicePreviewStreamSession._(
+      uri: Uri.parse(
+        'http://${server.address.address}:${server.port}/preview.h264',
+      ),
+      preferredRenderer: DevicePreviewRendererKind.streamingPlayer,
+      aspectRatio: primaryProfile == null
+          ? null
+          : primaryProfile.width / primaryProfile.height,
+      videoWidth: primaryProfile?.width,
+      videoHeight: primaryProfile?.height,
+      adbInputScreenSize: inputScreenSize,
+      backendName: 'screenrecord',
+      errors: errors.stream,
+      controlHost: null,
+      controlPort: null,
+      stop: stop,
+    );
+  }
+
+  Future<Uint8List> captureScreen(String deviceId, {int? transportId}) async {
+    final adbPath = _adbPath;
+
+    final process = await Process.start(adbPath, [
+      ..._adbTargetArgs(deviceId, transportId),
+      'exec-out',
+      'screencap',
+      '-p',
+    ], environment: _adbEnvironment);
+
+    final stdoutBytes = await process.stdout.fold<BytesBuilder>(
+      BytesBuilder(copy: false),
+      (buffer, chunk) => buffer..add(chunk),
+    );
+
+    final stderrText = await process.stderr
+        .transform(SystemEncoding().decoder)
+        .join();
+
+    final exitCode = await process.exitCode;
+
+    if (exitCode != 0) {
+      final message = stderrText.trim();
+
+      throw ProcessException(
+        adbPath,
+        [
+          ..._adbTargetArgs(deviceId, transportId),
+          'exec-out',
+          'screencap',
+          '-p',
+        ],
+        message,
+        exitCode,
+      );
+    }
+
+    final bytes = stdoutBytes.takeBytes();
+
+    if (bytes.isEmpty) {
+      throw const FileSystemException('Empty screenshot payload');
+    }
+
+    return bytes;
+  }
+
+  Future<DeviceScreenSize> readScreenSize(
+    String deviceId, {
+    int? transportId,
+  }) async {
+    final output = await _runAdb(deviceId, [
+      'shell',
+      'wm',
+      'size',
+    ], transportId: transportId);
+
+    final matches = RegExp(
+      r'(?:Physical|Override) size:\s*(\d+)x(\d+)',
+    ).allMatches(output);
+
+    if (matches.isEmpty) {
+      throw FormatException('Could not parse device screen size: $output');
+    }
+
+    final match = matches.last;
+
+    return DeviceScreenSize(
+      width: int.parse(match.group(1)!),
+      height: int.parse(match.group(2)!),
+    );
+  }
+
+  Future<DeviceScreenSize?> _tryReadScreenSize(
+    String deviceId, {
+    int? transportId,
+  }) async {
+    try {
+      final size = await readScreenSize(deviceId, transportId: transportId);
+
+      if (size.width <= 0 || size.height <= 0) {
+        return null;
+      }
+
+      return size;
+    } catch (e) {
+      _debugLog('Unable to read device size for preview geometry: $e');
+      return null;
+    }
+  }
+
+  DeviceScreenSize _scaledVideoSize(
+    DeviceScreenSize screenSize, {
+    required int maxLongSide,
+  }) {
+    final width = max(screenSize.width, 1);
+    final height = max(screenSize.height, 1);
+    final longSide = max(width, height);
+
+    if (longSide <= maxLongSide) {
+      return DeviceScreenSize(width: width, height: height);
+    }
+
+    final scale = maxLongSide / longSide;
+
+    return DeviceScreenSize(
+      width: _evenDimension(max(2, (width * scale).round())),
+      height: _evenDimension(max(2, (height * scale).round())),
+    );
+  }
+
+  int _evenDimension(int value) => max(2, value.isEven ? value : value - 1);
+
+  Future<List<_ScreenrecordProfile>> _screenrecordProfiles(
+    String deviceId, {
+    int? transportId,
+    DeviceScreenSize? screenSize,
+  }) async {
+    try {
+      final size =
+          screenSize ??
+          await readScreenSize(deviceId, transportId: transportId);
+      final profiles = <_ScreenrecordProfile>[];
+
+      for (final shortSide in const [720, 540]) {
+        profiles.add(
+          _ScreenrecordProfile.fromScreenSize(
+            size,
+            shortSide: shortSide,
+            bitRate: shortSide >= 720 ? '4000000' : '2500000',
+          ),
+        );
+      }
+
+      return _dedupeScreenrecordProfiles(profiles);
+    } catch (e) {
+      _debugLog('Unable to read device size for screenrecord profile: $e');
+      return _fallbackScreenrecordProfiles;
+    }
+  }
+
+  List<_ScreenrecordProfile> _dedupeScreenrecordProfiles(
+    List<_ScreenrecordProfile> profiles,
+  ) {
+    final seen = <String>{};
+
+    return [
+      for (final profile in profiles)
+        if (seen.add(profile.size)) profile,
+    ];
+  }
+
+  Future<void> inputTap(
+    String deviceId, {
+    int? transportId,
+    DeviceScreenSize? screenSize,
+    required double normalizedX,
+    required double normalizedY,
+  }) async {
+    final size =
+        screenSize ?? await readScreenSize(deviceId, transportId: transportId);
+    final point = _normalizedInputPoint(size, normalizedX, normalizedY);
+
+    await _runAdb(deviceId, [
+      'shell',
+      'input',
+      'tap',
+      '${point.x}',
+      '${point.y}',
+    ], transportId: transportId);
+  }
+
+  Future<void> inputLongPress(
+    String deviceId, {
+    int? transportId,
+    DeviceScreenSize? screenSize,
+    required double normalizedX,
+    required double normalizedY,
+    required Duration duration,
+  }) async {
+    final size =
+        screenSize ?? await readScreenSize(deviceId, transportId: transportId);
+    final point = _normalizedInputPoint(size, normalizedX, normalizedY);
+    final durationMs = duration.inMilliseconds.clamp(650, 5000).toInt();
+
+    await _runAdb(deviceId, [
+      'shell',
+      'input',
+      'swipe',
+      '${point.x}',
+      '${point.y}',
+      '${point.x}',
+      '${point.y}',
+      '$durationMs',
+    ], transportId: transportId);
+  }
+
+  Future<void> inputSwipe(
+    String deviceId, {
+    int? transportId,
+    DeviceScreenSize? screenSize,
+    required double startNormalizedX,
+    required double startNormalizedY,
+    required double endNormalizedX,
+    required double endNormalizedY,
+    required Duration duration,
+  }) async {
+    final size =
+        screenSize ?? await readScreenSize(deviceId, transportId: transportId);
+    final start = _normalizedInputPoint(
+      size,
+      startNormalizedX,
+      startNormalizedY,
+    );
+    final end = _normalizedInputPoint(size, endNormalizedX, endNormalizedY);
+    final durationMs = duration.inMilliseconds.clamp(60, 1000).toInt();
+
+    await _runAdb(deviceId, [
+      'shell',
+      'input',
+      'swipe',
+      '${start.x}',
+      '${start.y}',
+      '${end.x}',
+      '${end.y}',
+      '$durationMs',
+    ], transportId: transportId);
+  }
+
+  Future<Process> _startScreenrecord(
+    String deviceId,
+    _ScreenrecordProfile profile, {
+    int? transportId,
+  }) {
+    final adbPath = _adbPath;
+
+    return Process.start(adbPath, [
+      ..._adbTargetArgs(deviceId, transportId),
+      'exec-out',
+      'screenrecord',
+      '--output-format=h264',
+      '--bit-rate',
+      profile.bitRate,
+      '--size',
+      profile.size,
+      '-',
+    ], environment: _adbEnvironment);
+  }
+
+  ({int x, int y}) _normalizedInputPoint(
+    DeviceScreenSize size,
+    double normalizedX,
+    double normalizedY,
+  ) {
+    final width = max(size.width, 1);
+    final height = max(size.height, 1);
+
+    final x = (normalizedX.clamp(0.0, 1.0) * (width - 1))
+        .round()
+        .clamp(0, width - 1)
+        .toInt();
+
+    final y = (normalizedY.clamp(0.0, 1.0) * (height - 1))
+        .round()
+        .clamp(0, height - 1)
+        .toInt();
+
+    return (x: x, y: y);
+  }
+
+  Future<String> _ensureScrcpyServerAsset() async {
+    final dir = Directory(p.join(_paths.base, 'runtime', 'scrcpy'));
+    await dir.create(recursive: true);
+
+    final file = File(p.join(dir.path, 'scrcpy-server-v$_scrcpyVersion.jar'));
+
+    if (await file.exists()) {
+      await _validateScrcpyServerAsset(file);
+      return file.path;
+    }
+
+    final data = await rootBundle.load(_scrcpyAssetPath);
+    await file.writeAsBytes(data.buffer.asUint8List(), flush: true);
+    await _validateScrcpyServerAsset(file);
+
+    return file.path;
+  }
+
+  Future<int> _reserveTcpPort() async {
+    final socket = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final port = socket.port;
+    await socket.close();
+
+    return port;
+  }
+
+  Future<Socket> _connectForwardedSocket(
+    int port,
+    Process process,
+    StringBuffer serverLogs, {
+    required DevicePreviewRendererKind preferredRenderer,
+    required String socketName,
+  }) async {
+    final deadline = DateTime.now().add(const Duration(seconds: 5));
+    Object? lastError;
+
+    while (DateTime.now().isBefore(deadline)) {
+      final exitCode = await _peekExitCode(process);
+
+      if (exitCode != null) {
+        final details = serverLogs.toString().trim();
+
+        throw ProcessException(
+          'scrcpy-server',
+          const [],
+          details.isEmpty
+              ? 'scrcpy-server exited with code $exitCode before first video packet. '
+                    'renderer=$preferredRenderer socket=$socketName port=$port'
+              : 'scrcpy-server exited with code $exitCode before first video packet. '
+                    'renderer=$preferredRenderer socket=$socketName port=$port\n'
+                    '[server]\n$details',
+          exitCode,
+        );
+      }
+
+      try {
+        return await Socket.connect(
+          InternetAddress.loopbackIPv4,
+          port,
+          timeout: const Duration(milliseconds: 250),
+        );
+      } catch (e) {
+        lastError = e;
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+      }
+    }
+
+    throw TimeoutException(
+      'Timed out connecting to scrcpy-server socket. '
+      'renderer=$preferredRenderer socket=$socketName port=$port '
+      'lastError=$lastError${_serverLogDetails(serverLogs)}',
+    );
+  }
+
+  Future<_ScrcpyControlClient> _connectScrcpyControlClient(
+    int port,
+    Process process,
+    StringBuffer serverLogs, {
+    required String socketName,
+  }) async {
+    final deadline = DateTime.now().add(const Duration(seconds: 5));
+    Object? lastError;
+
+    while (DateTime.now().isBefore(deadline)) {
+      final exitCode = await _peekExitCode(process);
+
+      if (exitCode != null) {
+        final details = serverLogs.toString().trim();
+
+        throw ProcessException(
+          'scrcpy-server',
+          const [],
+          details.isEmpty
+              ? 'control-only scrcpy-server exited with code $exitCode before control connection. '
+                    'socket=$socketName port=$port'
+              : 'control-only scrcpy-server exited with code $exitCode before control connection. '
+                    'socket=$socketName port=$port\n'
+                    '[server]\n$details',
+          exitCode,
+        );
+      }
+
+      try {
+        return await _ScrcpyControlClient.connect(
+          InternetAddress.loopbackIPv4.address,
+          port,
+          timeout: const Duration(milliseconds: 250),
+        );
+      } catch (e) {
+        lastError = e;
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+      }
+    }
+
+    throw TimeoutException(
+      'Timed out connecting to control-only scrcpy-server socket. '
+      'socket=$socketName port=$port lastError=$lastError'
+      '${_serverLogDetails(serverLogs)}',
+    );
+  }
+
+  Future<void> _ensureDeviceAvailable(String deviceId, int? transportId) async {
+    try {
+      final state = (await _runAdb(deviceId, [
+        'get-state',
+      ], transportId: transportId)).trim();
+
+      if (state != 'device') {
+        throw StateError('Device not found or disconnected.');
+      }
+    } catch (e) {
+      if (_isAdbDeviceNotFoundError(e)) {
+        throw StateError('Device not found or disconnected.');
+      }
+
+      rethrow;
+    }
+  }
+
+  Future<int?> _peekExitCode(Process process) async {
+    try {
+      return await process.exitCode.timeout(Duration.zero);
+    } on TimeoutException {
+      return null;
+    }
+  }
+
+  Future<String> _runAdb(
+    String deviceId,
+    List<String> args, {
+    int? transportId,
+    bool allowFailure = false,
+  }) async {
+    final adbPath = _adbPath;
+
+    final process = await Process.start(adbPath, [
+      ..._adbTargetArgs(deviceId, transportId),
+      ...args,
+    ], environment: _adbEnvironment);
+
+    final stdoutFuture = process.stdout
+        .transform(SystemEncoding().decoder)
+        .join();
+    final stderrFuture = process.stderr
+        .transform(SystemEncoding().decoder)
+        .join();
+
+    final exitCode = await process.exitCode.timeout(
+      const Duration(seconds: 10),
+      onTimeout: () {
+        process.kill(ProcessSignal.sigkill);
+        return -1;
+      },
+    );
+
+    final stdout = await stdoutFuture;
+    final stderr = await stderrFuture;
+
+    if (exitCode != 0 && !allowFailure) {
+      throw ProcessException(
+        adbPath,
+        [..._adbTargetArgs(deviceId, transportId), ...args],
+        stderr.trim(),
+        exitCode,
+      );
+    }
+
+    return stdout;
+  }
+
+  Future<void> _validateScrcpyServerAsset(File file) async {
+    final size = await file.length();
+
+    if (size <= 0) {
+      throw FileSystemException('scrcpy-server asset is empty.', file.path);
+    }
+
+    if (size < 16 * 1024) {
+      throw FileSystemException(
+        'scrcpy-server asset looks truncated ($size bytes).',
+        file.path,
+      );
+    }
+  }
+
+  List<String> _adbTargetArgs(String deviceId, int? transportId) {
+    if (transportId != null) {
+      return ['-t', '$transportId'];
+    }
+
+    return ['-s', deviceId];
+  }
+
+  String get _adbPath =>
+      File(_paths.adbBin).existsSync() ? _paths.adbBin : 'adb';
+
+  Map<String, String> get _adbEnvironment => _paths.adbEnvironment;
+
+  String _serverLogDetails(StringBuffer logs) {
+    final details = logs.toString().trim();
+
+    if (details.isEmpty) {
+      return '';
+    }
+
+    return '\n[server]\n$details';
+  }
+
+  bool _isAdbDeviceNotFoundError(Object error) {
+    final message = error.toString().toLowerCase();
+
+    return message.contains('device not found') ||
+        message.contains('no device with transport id') ||
+        message.contains('no devices/emulators found') ||
+        message.contains('device offline') ||
+        message.contains('more than one device/emulator');
+  }
+
+  void _debugLog(String message) {
+    developer.log(message, name: 'DevicePreviewService');
+  }
+}
+
+class _ScreenrecordProfile {
+  const _ScreenrecordProfile({
+    required this.width,
+    required this.height,
+    required this.bitRate,
+  });
+
+  factory _ScreenrecordProfile.fromScreenSize(
+    DeviceScreenSize screenSize, {
+    required int shortSide,
+    required String bitRate,
+  }) {
+    final screenWidth = max(screenSize.width, 1);
+    final screenHeight = max(screenSize.height, 1);
+    final portrait = screenHeight >= screenWidth;
+    final short = min(screenWidth, screenHeight);
+    final long = max(screenWidth, screenHeight);
+    final targetShort = min(shortSide, short);
+    final targetLong = max(2, (targetShort * long / short).round());
+    final width = portrait ? targetShort : targetLong;
+    final height = portrait ? targetLong : targetShort;
+
+    return _ScreenrecordProfile(
+      width: _evenDimension(width),
+      height: _evenDimension(height),
+      bitRate: bitRate,
+    );
+  }
+
+  final int width;
+  final int height;
+  final String bitRate;
+
+  String get size => '${width}x$height';
+
+  static int _evenDimension(int value) =>
+      max(2, value.isEven ? value : value - 1);
+}
+
+class _ScrcpyControlHandle {
+  const _ScrcpyControlHandle({
+    required this.host,
+    required this.port,
+    required this.client,
+    required Future<void> Function() stop,
+  }) : _stop = stop;
+
+  final String host;
+  final int port;
+  final _ScrcpyControlClient client;
+  final Future<void> Function() _stop;
+
+  Future<void> stop() => _stop();
+}
+
+class _BufferedSocketRelay {
+  _BufferedSocketRelay._(
+    this._socket,
+    this._subscription,
+    List<int> initialBytes,
+  ) : _buffer = BytesBuilder(copy: false)..add(initialBytes);
+
+  final Socket _socket;
+  final StreamSubscription<Uint8List> _subscription;
+  final BytesBuilder _buffer;
+  bool _piped = false;
+
+  static Future<_BufferedSocketRelay> bootstrap(
+    Socket socket, {
+    required int minBytes,
+    required Duration timeout,
+    required String Function() onBootstrapFailure,
+  }) async {
+    final buffer = BytesBuilder(copy: false);
+    final completer = Completer<_BufferedSocketRelay>();
+
+    late final StreamSubscription<Uint8List> subscription;
+    Timer? timer;
+
+    void completeError(Object error, [StackTrace? stackTrace]) {
+      if (completer.isCompleted) return;
+
+      timer?.cancel();
+      completer.completeError(error, stackTrace);
+    }
+
+    subscription = socket.listen(
+      (chunk) {
+        buffer.add(chunk);
+
+        if (buffer.length >= minBytes && !completer.isCompleted) {
+          subscription.pause();
+          timer?.cancel();
+
+          completer.complete(
+            _BufferedSocketRelay._(socket, subscription, buffer.takeBytes()),
+          );
+        }
+      },
+      onError: (Object error, StackTrace stackTrace) {
+        completeError(
+          StateError('Bootstrap failed before first packets: $error'),
+          stackTrace,
+        );
+      },
+      onDone: () {
+        completeError(StateError(onBootstrapFailure()));
+      },
+      cancelOnError: true,
+    );
+
+    timer = Timer(timeout, () {
+      completeError(
+        TimeoutException(
+          'Timed out waiting for the first video packets from scrcpy-server.',
+        ),
+      );
+    });
+
+    return completer.future;
+  }
+
+  Future<void> pipeTo(IOSink sink) async {
+    if (_piped) {
+      throw StateError('Preview stream has already been consumed.');
+    }
+
+    _piped = true;
+
+    final pendingBytes = _buffer.takeBytes();
+
+    if (pendingBytes.isNotEmpty) {
+      sink.add(pendingBytes);
+    }
+
+    final completer = Completer<void>();
+
+    _subscription
+      ..onData((chunk) {
+        try {
+          sink.add(chunk);
+        } catch (_) {
+          _socket.destroy();
+        }
+      })
+      ..onError((Object error, StackTrace stackTrace) {
+        if (!completer.isCompleted) {
+          completer.completeError(error, stackTrace);
+        }
+      })
+      ..onDone(() {
+        if (!completer.isCompleted) {
+          completer.complete();
+        }
+      })
+      ..resume();
+
+    try {
+      await completer.future;
+    } finally {
+      try {
+        await sink.flush();
+      } catch (_) {}
+
+      try {
+        await sink.close();
+      } catch (_) {}
+    }
+  }
+
+  Future<void> close() async {
+    try {
+      await _subscription.cancel();
+    } catch (_) {}
+
+    try {
+      _socket.destroy();
+    } catch (_) {}
+  }
+}

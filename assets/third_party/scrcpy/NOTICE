@@ -1,0 +1,9 @@
+scrcpy-server v3.3.4
+
+Project: https://github.com/Genymobile/scrcpy
+License: Apache License 2.0
+Embedded file: scrcpy-server-v3.3.4.jar
+SHA-256: 8588238c9a5a00aa542906b6ec7e6d5541d9ffb9b5d0f6e1bc0e365e2303079e
+
+This app embeds the official scrcpy-server release artifact to provide
+low-latency Android screen preview over ADB.
