@@ -214,17 +214,15 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
   bool _isCapturingPreview = false;
   String? _previewDeviceId;
   int? _previewDeviceTransportId;
-  Future<void> _deviceRotationQueue = Future<void>.value();
-  DeviceUserRotationSetting? _originalDeviceRotation;
-  DeviceFixedToUserRotationSetting? _originalFixedToUserRotation;
-  String? _rotationDeviceId;
-  int? _rotationDeviceTransportId;
-  bool _hasUserRequestedRotation = false;
   final Set<String> _softwareScrcpyPreferredDeviceIds = <String>{};
   DevicePreviewQualityProfile _previewQualityProfile =
       DevicePreviewQualityProfile.quality;
   DateTime? _lastPreviewProfileChangeAt;
   Future<void> _previewPointerQueue = Future<void>.value();
+  Future<void> _deviceRotationQueue = Future<void>.value();
+  String? _rotationOverrideDeviceId;
+  int? _rotationOverrideTransportId;
+  int _rotationOverrideGeneration = 0;
   DeviceScreenSize? _previewAdbInputScreenSize;
   String? _previewAdbInputDeviceId;
   int? _previewAdbInputTransportId;
@@ -282,7 +280,6 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
           selectedDeviceId != previousSelectedDeviceId ||
           selectedDeviceTransportId != previousSelectedDeviceTransportId;
       if (selectedDeviceChanged) {
-        unawaited(_restoreDeviceRotation());
         _previewQualityProfile = DevicePreviewQualityProfile.quality;
         _lastPreviewProfileChangeAt = null;
         _clearPreviewAdbInputScreenSize();
@@ -334,6 +331,15 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
             ? state.devicePreviewRetryAttempt
             : 0,
       );
+      if (selectedDeviceChanged && previousSelectedDeviceId != null) {
+        unawaited(
+          _releaseRotationOverrideForDevice(
+            previousSelectedDeviceId,
+            transportId: previousSelectedDeviceTransportId,
+          ),
+        );
+      }
+      unawaited(_repairPendingRotationOverrides(devices));
       if (syncPreview) {
         _syncPreviewPolling();
       }
@@ -408,7 +414,6 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
   void _rotatePreviewAndDevice(double deltaTurns) {
     final nextTurns = state.rotationTurns + deltaTurns;
     state = state.copyWith(rotationTurns: nextTurns);
-    _hasUserRequestedRotation = true;
 
     final device = state.selectedDevice;
     if (device == null || !device.isAvailable) {
@@ -420,7 +425,12 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
     _previewDeviceTransportId = device.transportId;
     final sessionId = _previewSessionId;
     unawaited(
-      _restartStreamingPreviewForRotation(sessionId, device, nextTurns),
+      _restartStreamingPreviewForRotation(
+        sessionId,
+        device,
+        nextTurns,
+        forceDeviceRotation: true,
+      ),
     );
   }
 
@@ -695,7 +705,7 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
     _previewSessionId++;
     _previewDeviceId = null;
     _previewDeviceTransportId = null;
-    unawaited(_restoreDeviceRotation());
+    unawaited(_releaseActiveRotationOverride());
     unawaited(_stopPreviewStream());
   }
 
@@ -983,145 +993,205 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
     await session?.stop();
   }
 
-  Future<void> _syncDeviceRotationToPreview(
-    ConnectedDevice device,
-    double turns,
-  ) {
-    if (!_hasUserRequestedRotation) {
-      return Future<void>.value();
-    }
-
-    final rotation = DeviceUserRotationSetting.normalizeRotation(turns);
-    return _queueDeviceRotationTask(() async {
-      final service = DevicePreviewService(_paths);
-      await _captureOriginalDeviceRotationIfNeeded(device, service);
-      try {
-        await service.enableFixedToUserRotation(
-          device.id,
-          transportId: device.transportId,
-        );
-      } catch (error, stackTrace) {
-        _logDeviceRotationFailure(error, stackTrace);
-      }
-      await service.lockUserRotation(
-        device.id,
-        transportId: device.transportId,
-        rotation: rotation,
-      );
-    });
-  }
-
   Future<void> _restartStreamingPreviewForRotation(
     int sessionId,
     ConnectedDevice device,
-    double turns,
-  ) async {
-    final waitsForDeviceRotation = _hasUserRequestedRotation;
-    await _syncDeviceRotationToPreview(device, turns);
-    if (_isPreviewSessionStale(sessionId, device.id)) return;
+    double turns, {
+    bool forceDeviceRotation = false,
+  }) async {
+    int? sessionRotationGeneration;
+    var releaseSessionRotation = false;
+    try {
+      if (forceDeviceRotation) {
+        sessionRotationGeneration = await _applySessionDeviceRotation(
+          device,
+          turns,
+        );
+        if (_isPreviewSessionStale(sessionId, device.id)) {
+          releaseSessionRotation = true;
+          return;
+        }
+        if (sessionRotationGeneration != null) {
+          await Future<void>.delayed(_rotationPreviewRestartDelay);
+          if (_isPreviewSessionStale(sessionId, device.id)) {
+            releaseSessionRotation = true;
+            return;
+          }
+        }
+      }
 
-    if (waitsForDeviceRotation) {
-      await Future<void>.delayed(_rotationPreviewRestartDelay);
-      if (_isPreviewSessionStale(sessionId, device.id)) return;
+      await _startStreamingPreview(
+        sessionId,
+        device,
+        renderer: state.devicePreviewRenderer ?? _defaultPreviewRenderer,
+        videoEncoder: _preferredScrcpyVideoEncoder(device),
+        displayRotation: DevicePreviewDisplayRotation.fromTurns(turns),
+      );
+
+      if (sessionRotationGeneration != null &&
+          !_isDevicePreviewActiveFor(device)) {
+        releaseSessionRotation = true;
+      }
+    } catch (_) {
+      releaseSessionRotation = true;
+      rethrow;
+    } finally {
+      if (releaseSessionRotation && sessionRotationGeneration != null) {
+        await _releaseRotationOverrideForDevice(
+          device.id,
+          transportId: device.transportId,
+          generation: sessionRotationGeneration,
+        );
+      }
     }
-
-    await _startStreamingPreview(
-      sessionId,
-      device,
-      renderer: state.devicePreviewRenderer ?? _defaultPreviewRenderer,
-      videoEncoder: _preferredScrcpyVideoEncoder(device),
-      displayRotation: DeviceUserRotationSetting.normalizeRotation(turns),
-    );
   }
 
-  Future<void> _restoreDeviceRotation() {
-    return _queueDeviceRotationTask(_restoreDeviceRotationNow);
-  }
-
-  Future<void> _queueDeviceRotationTask(Future<void> Function() task) {
-    final next = _deviceRotationQueue.then((_) async {
+  Future<int?> _applySessionDeviceRotation(
+    ConnectedDevice device,
+    double turns,
+  ) {
+    final rotation = DevicePreviewDisplayRotation.fromTurns(turns);
+    final generation = _rotationOverrideGeneration + 1;
+    _rotationOverrideGeneration = generation;
+    _rotationOverrideDeviceId = device.id;
+    _rotationOverrideTransportId = device.transportId;
+    return _queueDeviceRotationTask(() async {
       try {
-        await task();
-      } catch (error, stackTrace) {
-        _logDeviceRotationFailure(error, stackTrace);
+        await DevicePreviewService(_paths).applySessionUserRotationForPreview(
+          device.id,
+          transportId: device.transportId,
+          rotation: rotation,
+        );
+        return generation;
+      } catch (e, st) {
+        if (_isActiveRotationOverride(
+          device.id,
+          device.transportId,
+          generation: generation,
+        )) {
+          _rotationOverrideDeviceId = null;
+          _rotationOverrideTransportId = null;
+        }
+        _logDeviceRotationFailure(e, st);
+        return null;
       }
     });
-    _deviceRotationQueue = next;
-    return next;
   }
 
-  Future<void> _captureOriginalDeviceRotationIfNeeded(
-    ConnectedDevice device,
-    DevicePreviewService service,
-  ) async {
-    if (_rotationDeviceId == device.id &&
-        _rotationDeviceTransportId == device.transportId &&
-        _originalDeviceRotation != null) {
-      return;
+  bool _isDevicePreviewActiveFor(ConnectedDevice device) {
+    final selectedDevice = state.selectedDevice;
+    if (selectedDevice == null ||
+        !selectedDevice.isAvailable ||
+        selectedDevice.id != device.id ||
+        selectedDevice.transportId != device.transportId) {
+      return false;
     }
 
-    if (_originalDeviceRotation != null) {
-      try {
-        await _restoreDeviceRotationNow();
-      } catch (error, stackTrace) {
-        _logDeviceRotationFailure(error, stackTrace);
-      }
+    return switch (state.devicePreviewMode) {
+      DevicePreviewMode.streaming ||
+      DevicePreviewMode.fallbackScreenshot => true,
+      DevicePreviewMode.idle ||
+      DevicePreviewMode.starting ||
+      DevicePreviewMode.unavailable => false,
+    };
+  }
+
+  Future<void> _releaseActiveRotationOverride() {
+    final deviceId = _rotationOverrideDeviceId;
+    if (deviceId == null) {
+      return Future<void>.value();
     }
 
-    _originalDeviceRotation = await service.readUserRotation(
-      device.id,
-      transportId: device.transportId,
+    return _releaseRotationOverrideForDevice(
+      deviceId,
+      transportId: _rotationOverrideTransportId,
     );
-    try {
-      _originalFixedToUserRotation = await service.readFixedToUserRotation(
+  }
+
+  Future<void> _repairPendingRotationOverrides(
+    List<ConnectedDevice> devices,
+  ) async {
+    for (final device in devices) {
+      if (!device.isAvailable) continue;
+      if (device.id == _rotationOverrideDeviceId) continue;
+      await _releaseRotationOverrideForDevice(
         device.id,
         transportId: device.transportId,
       );
-    } catch (error, stackTrace) {
-      _originalFixedToUserRotation = null;
-      _logDeviceRotationFailure(error, stackTrace);
     }
-    _rotationDeviceId = device.id;
-    _rotationDeviceTransportId = device.transportId;
   }
 
-  Future<void> _restoreDeviceRotationNow() async {
-    final setting = _originalDeviceRotation;
-    final fixedSetting = _originalFixedToUserRotation;
-    final deviceId = _rotationDeviceId;
-    final transportId = _rotationDeviceTransportId;
-    if ((setting == null && fixedSetting == null) || deviceId == null) {
-      return;
+  Future<void> _releaseRotationOverrideForDevice(
+    String? deviceId, {
+    int? transportId,
+    int? generation,
+  }) {
+    if (deviceId == null) {
+      return Future<void>.value();
     }
 
-    _originalDeviceRotation = null;
-    _originalFixedToUserRotation = null;
-    _rotationDeviceId = null;
-    _rotationDeviceTransportId = null;
+    return _queueDeviceRotationTask(() async {
+      if (generation != null &&
+          !_isActiveRotationOverride(
+            deviceId,
+            transportId,
+            generation: generation,
+          )) {
+        return;
+      }
 
-    final service = DevicePreviewService(_paths);
-    if (setting != null) {
       try {
-        await service.restoreUserRotation(
+        await DevicePreviewService(
+          _paths,
+        ).repairPendingRotationOverride(deviceId, transportId: transportId);
+        if (_isActiveRotationOverride(
           deviceId,
-          transportId: transportId,
-          setting: setting,
-        );
-      } catch (error, stackTrace) {
-        _logDeviceRotationFailure(error, stackTrace);
+          transportId,
+          generation: generation,
+        )) {
+          _rotationOverrideDeviceId = null;
+          _rotationOverrideTransportId = null;
+        }
+      } catch (e, st) {
+        _logDeviceRotationFailure(e, st);
       }
+    });
+  }
+
+  bool _isActiveRotationOverride(
+    String deviceId,
+    int? transportId, {
+    int? generation,
+  }) {
+    if (generation != null && _rotationOverrideGeneration != generation) {
+      return false;
     }
-    if (fixedSetting != null) {
-      try {
-        await service.restoreFixedToUserRotation(
-          deviceId,
-          transportId: transportId,
-          setting: fixedSetting,
-        );
-      } catch (error, stackTrace) {
-        _logDeviceRotationFailure(error, stackTrace);
-      }
+    if (_rotationOverrideDeviceId != deviceId) {
+      return false;
     }
+    final activeTransportId = _rotationOverrideTransportId;
+    if (activeTransportId == null || transportId == null) {
+      return true;
+    }
+    return activeTransportId == transportId;
+  }
+
+  Future<T> _queueDeviceRotationTask<T>(Future<T> Function() task) {
+    final next = _deviceRotationQueue.then(
+      (_) => task(),
+      onError: (_) => task(),
+    );
+    _deviceRotationQueue = next.then<void>((_) {}, onError: (_) {});
+    return next;
+  }
+
+  void _logDeviceRotationFailure(Object error, StackTrace stackTrace) {
+    developer.log(
+      'Unable to sync/restore Android device rotation.',
+      name: 'PhoneMirrorController',
+      error: error,
+      stackTrace: stackTrace,
+    );
   }
 
   Future<void> _handlePreviewPointer({
@@ -1621,7 +1691,7 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
   }
 
   int get _currentDisplayRotation {
-    return DeviceUserRotationSetting.normalizeRotation(state.rotationTurns);
+    return DevicePreviewDisplayRotation.fromTurns(state.rotationTurns);
   }
 
   bool get _isSoftwareScrcpyPreviewActive {
@@ -1741,15 +1811,6 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
       'cancel' => DevicePreviewPointerPhase.cancel,
       _ => null,
     };
-  }
-
-  void _logDeviceRotationFailure(Object error, StackTrace stackTrace) {
-    developer.log(
-      'Unable to sync Android device rotation with preview.',
-      name: 'PhoneMirrorController',
-      error: error,
-      stackTrace: stackTrace,
-    );
   }
 }
 

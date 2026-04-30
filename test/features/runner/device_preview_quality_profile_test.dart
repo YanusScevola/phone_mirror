@@ -55,46 +55,149 @@ Aborted
     });
   });
 
+  group('DevicePreviewDisplayRotation', () {
+    test('normalizes preview turns to display rotation values', () {
+      expect(DevicePreviewDisplayRotation.fromTurns(0), 0);
+      expect(DevicePreviewDisplayRotation.fromTurns(0.25), 1);
+      expect(DevicePreviewDisplayRotation.fromTurns(0.5), 2);
+      expect(DevicePreviewDisplayRotation.fromTurns(0.75), 3);
+      expect(DevicePreviewDisplayRotation.fromTurns(-0.25), 3);
+      expect(DevicePreviewDisplayRotation.fromTurns(1.25), 1);
+    });
+
+    test('maps preview button deltas to scrcpy rotate-device steps', () {
+      expect(DevicePreviewDisplayRotation.scrcpyRotateStepsForDelta(0.25), 1);
+      expect(DevicePreviewDisplayRotation.scrcpyRotateStepsForDelta(-0.25), 3);
+    });
+  });
+
+  group('DeviceRotationWindowManagerCommands', () {
+    test('session lock uses only user rotation', () {
+      final commands =
+          DeviceRotationWindowManagerCommands.sessionUserRotationOverride(5);
+
+      expect(commands, [
+        ['shell', 'wm', 'user-rotation', 'lock', '1'],
+      ]);
+      expect(
+        commands.any((command) => command.contains('fixed-to-user-rotation')),
+        isFalse,
+      );
+      expect(commands.any((command) => command.contains('enabled')), isFalse);
+    });
+
+    test('builds safe release commands for WindowManager blockers', () {
+      final commands =
+          DeviceRotationWindowManagerCommands.safeReleaseSessionOverride();
+      final flatCommands = commands.expand((command) => command);
+
+      expect(commands, [
+        ['shell', 'wm', 'user-rotation', 'free'],
+        ['shell', 'wm', 'fixed-to-user-rotation', 'disabled'],
+        ['shell', 'wm', 'set-ignore-orientation-request', 'false'],
+      ]);
+      expect(flatCommands, isNot(contains('enabled')));
+      expect(flatCommands, isNot(contains('default')));
+    });
+  });
+
   group('DeviceUserRotationSetting', () {
-    test('parses locked user rotation output', () {
-      final setting = DeviceUserRotationSetting.parse('lock 3\n');
+    test('parses adb user-rotation output', () {
+      final free = DeviceUserRotationSetting.parse('free\n');
+      expect(free.mode, DeviceUserRotationMode.free);
+      expect(free.rotation, isNull);
 
-      expect(setting.mode, DeviceUserRotationMode.locked);
-      expect(setting.rotation, 3);
-      expect(setting.toAdbUserRotationArgs(), ['lock', '3']);
+      final locked = DeviceUserRotationSetting.parse('lock 3\n');
+      expect(locked.mode, DeviceUserRotationMode.locked);
+      expect(locked.rotation, 3);
+
+      final lockedAlias = DeviceUserRotationSetting.parse('locked 1\n');
+      expect(lockedAlias.mode, DeviceUserRotationMode.locked);
+      expect(lockedAlias.rotation, 1);
     });
 
-    test('parses free user rotation output', () {
-      final setting = DeviceUserRotationSetting.parse('free\n');
-
-      expect(setting.mode, DeviceUserRotationMode.free);
-      expect(setting.rotation, isNull);
-      expect(setting.toAdbUserRotationArgs(), ['free']);
-    });
-
-    test('normalizes preview turns to Android rotation values', () {
-      expect(DeviceUserRotationSetting.normalizeRotation(0), 0);
-      expect(DeviceUserRotationSetting.normalizeRotation(0.25), 1);
-      expect(DeviceUserRotationSetting.normalizeRotation(0.5), 2);
-      expect(DeviceUserRotationSetting.normalizeRotation(0.75), 3);
-      expect(DeviceUserRotationSetting.normalizeRotation(-0.25), 3);
-      expect(DeviceUserRotationSetting.normalizeRotation(1.25), 1);
+    test('builds adb user-rotation restore args', () {
+      expect(const DeviceUserRotationSetting.free().toAdbUserRotationArgs(), [
+        'free',
+      ]);
+      expect(
+        const DeviceUserRotationSetting.locked(2).toAdbUserRotationArgs(),
+        ['lock', '2'],
+      );
     });
   });
 
   group('DeviceFixedToUserRotationSetting', () {
-    test('parses enabled fixed rotation output', () {
-      final setting = DeviceFixedToUserRotationSetting.parse('enabled\n');
-
-      expect(setting.mode, DeviceFixedToUserRotationMode.enabled);
-      expect(setting.toAdbFixedToUserRotationArg(), 'enabled');
+    test('parses adb fixed-to-user-rotation output', () {
+      expect(
+        DeviceFixedToUserRotationSetting.parse('enabled\n').mode,
+        DeviceFixedToUserRotationMode.enabled,
+      );
+      expect(
+        DeviceFixedToUserRotationSetting.parse('disabled\n').mode,
+        DeviceFixedToUserRotationMode.disabled,
+      );
+      expect(
+        DeviceFixedToUserRotationSetting.parse('default\n').mode,
+        DeviceFixedToUserRotationMode.systemDefault,
+      );
     });
 
-    test('parses default fixed rotation output', () {
-      final setting = DeviceFixedToUserRotationSetting.parse('default\n');
+    test('builds adb fixed-to-user-rotation restore args', () {
+      expect(
+        const DeviceFixedToUserRotationSetting.enabled()
+            .toAdbFixedToUserRotationArg(),
+        'enabled',
+      );
+      expect(
+        const DeviceFixedToUserRotationSetting.disabled()
+            .toAdbFixedToUserRotationArg(),
+        'disabled',
+      );
+      expect(
+        const DeviceFixedToUserRotationSetting.systemDefault()
+            .toAdbFixedToUserRotationArg(),
+        'default',
+      );
+    });
+  });
 
-      expect(setting.mode, DeviceFixedToUserRotationMode.systemDefault);
-      expect(setting.toAdbFixedToUserRotationArg(), 'default');
+  group('DeviceRotationRestoreRecord', () {
+    test('round-trips JSON', () {
+      final record = DeviceRotationRestoreRecord(
+        deviceId: 'device:serial/one',
+        capturedAt: DateTime.utc(2026, 4, 30, 10, 15),
+        userRotation: const DeviceUserRotationSetting.locked(1),
+        fixedToUserRotation: const DeviceFixedToUserRotationSetting.disabled(),
+      );
+
+      final restored = DeviceRotationRestoreRecord.fromJson(record.toJson());
+
+      expect(restored.deviceId, record.deviceId);
+      expect(restored.capturedAt, record.capturedAt);
+      expect(restored.userRotation?.mode, DeviceUserRotationMode.locked);
+      expect(restored.userRotation?.rotation, 1);
+      expect(
+        restored.fixedToUserRotation?.mode,
+        DeviceFixedToUserRotationMode.disabled,
+      );
+    });
+
+    test('uses a filesystem-safe file name', () {
+      final fileName = DeviceRotationRestoreRecord.fileNameForDeviceId(
+        'usb:1/device:ABC/DEF',
+      );
+
+      expect(fileName, endsWith('.json'));
+      expect(fileName, isNot(contains('/')));
+      expect(fileName, isNot(contains(r'\')));
+      expect(fileName, isNot(contains(':')));
+    });
+  });
+
+  group('ScrcpyControlMessage', () {
+    test('builds rotate-device packet', () {
+      expect(ScrcpyControlMessage.rotateDevicePacket(), [11]);
     });
   });
 

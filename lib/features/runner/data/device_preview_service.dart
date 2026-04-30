@@ -27,6 +27,76 @@ class DeviceScreenSize {
   final int height;
 }
 
+abstract final class DevicePreviewDisplayRotation {
+  static int fromTurns(double turns) {
+    final quarterTurns = turns * 4;
+    final rotation = quarterTurns.round().remainder(4);
+    return rotation < 0 ? rotation + 4 : rotation;
+  }
+
+  static int scrcpyRotateStepsForDelta(double deltaTurns) {
+    return fromTurns(deltaTurns);
+  }
+}
+
+abstract final class DeviceRotationWindowManagerCommands {
+  static List<String> readUserRotation() {
+    return const ['shell', 'wm', 'user-rotation'];
+  }
+
+  static List<String> lockUserRotation(int rotation) {
+    return [
+      'shell',
+      'wm',
+      'user-rotation',
+      'lock',
+      '${_normalizeRotation(rotation)}',
+    ];
+  }
+
+  static List<String> restoreUserRotation(DeviceUserRotationSetting setting) {
+    return ['shell', 'wm', 'user-rotation', ...setting.toAdbUserRotationArgs()];
+  }
+
+  static List<String> readFixedToUserRotation() {
+    return const ['shell', 'wm', 'fixed-to-user-rotation'];
+  }
+
+  static List<String> restoreFixedToUserRotation(
+    DeviceFixedToUserRotationSetting setting,
+  ) {
+    return [
+      'shell',
+      'wm',
+      'fixed-to-user-rotation',
+      setting.toAdbFixedToUserRotationArg(),
+    ];
+  }
+
+  static List<String> allowOrientationRequests() {
+    return const ['shell', 'wm', 'set-ignore-orientation-request', 'false'];
+  }
+
+  static List<List<String>> sessionUserRotationOverride(int rotation) {
+    return [lockUserRotation(rotation)];
+  }
+
+  static List<List<String>> safeReleaseSessionOverride() {
+    return [
+      restoreUserRotation(const DeviceUserRotationSetting.free()),
+      restoreFixedToUserRotation(
+        const DeviceFixedToUserRotationSetting.disabled(),
+      ),
+      allowOrientationRequests(),
+    ];
+  }
+
+  static int _normalizeRotation(int rotation) {
+    final normalized = rotation.remainder(4);
+    return normalized < 0 ? normalized + 4 : normalized;
+  }
+}
+
 enum DeviceUserRotationMode { free, locked }
 
 class DeviceUserRotationSetting {
@@ -60,9 +130,23 @@ class DeviceUserRotationSetting {
     };
   }
 
-  static int normalizeRotation(double turns) {
-    final quarterTurns = turns * 4;
-    return quarterTurns.round() % 4;
+  factory DeviceUserRotationSetting.fromJson(Map<String, Object?> json) {
+    final mode = json['mode'] as String?;
+    return switch (mode) {
+      'free' => const DeviceUserRotationSetting.free(),
+      'locked' => DeviceUserRotationSetting.locked(_readRotation(json)),
+      _ => throw FormatException('Unknown user rotation JSON mode: $mode'),
+    };
+  }
+
+  Map<String, Object?> toJson() {
+    return switch (mode) {
+      DeviceUserRotationMode.free => const {'mode': 'free'},
+      DeviceUserRotationMode.locked => {
+        'mode': 'locked',
+        'rotation': rotation ?? 0,
+      },
+    };
   }
 
   List<String> toAdbUserRotationArgs() {
@@ -79,6 +163,14 @@ class DeviceUserRotationSetting {
     final rotation = int.tryParse(parts[1]);
     if (rotation == null || rotation < 0 || rotation > 3) {
       throw FormatException('Invalid user rotation: ${parts[1]}');
+    }
+    return rotation;
+  }
+
+  static int _readRotation(Map<String, Object?> json) {
+    final rotation = (json['rotation'] as num?)?.toInt() ?? 0;
+    if (rotation < 0 || rotation > 3) {
+      throw FormatException('Invalid user rotation JSON value: $rotation');
     }
     return rotation;
   }
@@ -119,12 +211,95 @@ class DeviceFixedToUserRotationSetting {
     };
   }
 
+  factory DeviceFixedToUserRotationSetting.fromJson(Map<String, Object?> json) {
+    final mode = json['mode'] as String?;
+    return switch (mode) {
+      'enabled' => const DeviceFixedToUserRotationSetting.enabled(),
+      'disabled' => const DeviceFixedToUserRotationSetting.disabled(),
+      'default' => const DeviceFixedToUserRotationSetting.systemDefault(),
+      _ => throw FormatException(
+        'Unknown fixed-to-user-rotation JSON mode: $mode',
+      ),
+    };
+  }
+
+  Map<String, Object?> toJson() {
+    return switch (mode) {
+      DeviceFixedToUserRotationMode.enabled => const {'mode': 'enabled'},
+      DeviceFixedToUserRotationMode.disabled => const {'mode': 'disabled'},
+      DeviceFixedToUserRotationMode.systemDefault => const {'mode': 'default'},
+    };
+  }
+
   String toAdbFixedToUserRotationArg() {
     return switch (mode) {
       DeviceFixedToUserRotationMode.enabled => 'enabled',
       DeviceFixedToUserRotationMode.disabled => 'disabled',
       DeviceFixedToUserRotationMode.systemDefault => 'default',
     };
+  }
+}
+
+class DeviceRotationRestoreRecord {
+  const DeviceRotationRestoreRecord({
+    required this.deviceId,
+    required this.capturedAt,
+    this.userRotation,
+    this.fixedToUserRotation,
+  });
+
+  final String deviceId;
+  final DateTime capturedAt;
+  final DeviceUserRotationSetting? userRotation;
+  final DeviceFixedToUserRotationSetting? fixedToUserRotation;
+
+  factory DeviceRotationRestoreRecord.fromJson(Map<String, Object?> json) {
+    final deviceId = json['deviceId'] as String?;
+    final capturedAt = json['capturedAt'] as String?;
+    if (deviceId == null || deviceId.isEmpty || capturedAt == null) {
+      throw const FormatException('Invalid rotation restore record.');
+    }
+
+    final userRotation = json['userRotation'];
+    final fixedToUserRotation = json['fixedToUserRotation'];
+
+    return DeviceRotationRestoreRecord(
+      deviceId: deviceId,
+      capturedAt: DateTime.parse(capturedAt),
+      userRotation: userRotation is Map
+          ? DeviceUserRotationSetting.fromJson(
+              Map<String, Object?>.from(userRotation),
+            )
+          : null,
+      fixedToUserRotation: fixedToUserRotation is Map
+          ? DeviceFixedToUserRotationSetting.fromJson(
+              Map<String, Object?>.from(fixedToUserRotation),
+            )
+          : null,
+    );
+  }
+
+  Map<String, Object?> toJson() {
+    return {
+      'deviceId': deviceId,
+      'capturedAt': capturedAt.toIso8601String(),
+      if (userRotation != null) 'userRotation': userRotation!.toJson(),
+      if (fixedToUserRotation != null)
+        'fixedToUserRotation': fixedToUserRotation!.toJson(),
+    };
+  }
+
+  static String fileNameForDeviceId(String deviceId) {
+    final encoded = base64Url.encode(utf8.encode(deviceId)).replaceAll('=', '');
+    return '$encoded.json';
+  }
+}
+
+abstract final class ScrcpyControlMessage {
+  static const int rotateDeviceType = 11;
+
+  static Uint8List rotateDevicePacket() {
+    return Uint8List.fromList(const [rotateDeviceType]);
   }
 }
 
@@ -293,6 +468,21 @@ class DevicePreviewStreamSession {
     final client = await _ensureControlClient();
     await client.setClipboard(text);
     _lastSyncedClipboardText = text;
+  }
+
+  Future<bool> rotateDevice() async {
+    if (_controlDisabled || _controlHost == null || _controlPort == null) {
+      return false;
+    }
+
+    try {
+      final client = await _ensureControlClient();
+      await client.rotateDevice();
+    } catch (_) {
+      await disableControl();
+      rethrow;
+    }
+    return true;
   }
 
   Future<bool> injectPointer({
@@ -550,6 +740,10 @@ class _ScrcpyControlClient {
 
     data.buffer.asUint8List().setAll(14, textBytes);
     return _write(data.buffer.asUint8List());
+  }
+
+  Future<void> rotateDevice() {
+    return _write(ScrcpyControlMessage.rotateDevicePacket());
   }
 
   Future<void> _write(Uint8List data, {bool flush = true}) {
@@ -1646,12 +1840,11 @@ class DevicePreviewService {
     String deviceId, {
     int? transportId,
   }) async {
-    final output = await _runAdb(deviceId, [
-      'shell',
-      'cmd',
-      'window',
-      'user-rotation',
-    ], transportId: transportId);
+    final output = await _runAdb(
+      deviceId,
+      DeviceRotationWindowManagerCommands.readUserRotation(),
+      transportId: transportId,
+    );
 
     return DeviceUserRotationSetting.parse(output);
   }
@@ -1661,55 +1854,11 @@ class DevicePreviewService {
     int? transportId,
     required int rotation,
   }) async {
-    await _runAdb(deviceId, [
-      'shell',
-      'cmd',
-      'window',
-      'user-rotation',
-      'lock',
-      '${rotation % 4}',
-    ], transportId: transportId);
-  }
-
-  Future<DeviceFixedToUserRotationSetting> readFixedToUserRotation(
-    String deviceId, {
-    int? transportId,
-  }) async {
-    final output = await _runAdb(deviceId, [
-      'shell',
-      'cmd',
-      'window',
-      'fixed-to-user-rotation',
-    ], transportId: transportId);
-
-    return DeviceFixedToUserRotationSetting.parse(output);
-  }
-
-  Future<void> enableFixedToUserRotation(
-    String deviceId, {
-    int? transportId,
-  }) async {
-    await _runAdb(deviceId, [
-      'shell',
-      'cmd',
-      'window',
-      'fixed-to-user-rotation',
-      'enabled',
-    ], transportId: transportId);
-  }
-
-  Future<void> restoreFixedToUserRotation(
-    String deviceId, {
-    int? transportId,
-    required DeviceFixedToUserRotationSetting setting,
-  }) async {
-    await _runAdb(deviceId, [
-      'shell',
-      'cmd',
-      'window',
-      'fixed-to-user-rotation',
-      setting.toAdbFixedToUserRotationArg(),
-    ], transportId: transportId);
+    await _runAdb(
+      deviceId,
+      DeviceRotationWindowManagerCommands.lockUserRotation(rotation),
+      transportId: transportId,
+    );
   }
 
   Future<void> restoreUserRotation(
@@ -1717,13 +1866,139 @@ class DevicePreviewService {
     int? transportId,
     required DeviceUserRotationSetting setting,
   }) async {
-    await _runAdb(deviceId, [
-      'shell',
-      'cmd',
-      'window',
-      'user-rotation',
-      ...setting.toAdbUserRotationArgs(),
-    ], transportId: transportId);
+    await _runAdb(
+      deviceId,
+      DeviceRotationWindowManagerCommands.restoreUserRotation(setting),
+      transportId: transportId,
+    );
+  }
+
+  Future<DeviceFixedToUserRotationSetting> readFixedToUserRotation(
+    String deviceId, {
+    int? transportId,
+  }) async {
+    final output = await _runAdb(
+      deviceId,
+      DeviceRotationWindowManagerCommands.readFixedToUserRotation(),
+      transportId: transportId,
+    );
+
+    return DeviceFixedToUserRotationSetting.parse(output);
+  }
+
+  Future<void> restoreFixedToUserRotation(
+    String deviceId, {
+    int? transportId,
+    required DeviceFixedToUserRotationSetting setting,
+  }) async {
+    await _runAdb(
+      deviceId,
+      DeviceRotationWindowManagerCommands.restoreFixedToUserRotation(setting),
+      transportId: transportId,
+    );
+  }
+
+  Future<void> resetIgnoreOrientationRequest(
+    String deviceId, {
+    int? transportId,
+  }) async {
+    await _runAdb(
+      deviceId,
+      DeviceRotationWindowManagerCommands.allowOrientationRequests(),
+      transportId: transportId,
+    );
+  }
+
+  Future<void> applySessionUserRotationForPreview(
+    String deviceId, {
+    int? transportId,
+    required int rotation,
+  }) async {
+    final store = _DeviceRotationRestoreStore(_paths);
+    DeviceRotationRestoreRecord? record;
+
+    try {
+      record = await store.read(deviceId);
+    } catch (e) {
+      _debugLog('Unable to read rotation restore record: $e');
+    }
+
+    if (record == null) {
+      DeviceUserRotationSetting? userRotation;
+      DeviceFixedToUserRotationSetting? fixedToUserRotation;
+
+      try {
+        userRotation = await readUserRotation(
+          deviceId,
+          transportId: transportId,
+        );
+      } catch (e) {
+        _debugLog('Unable to capture user-rotation before override: $e');
+      }
+
+      try {
+        fixedToUserRotation = await readFixedToUserRotation(
+          deviceId,
+          transportId: transportId,
+        );
+      } catch (e) {
+        _debugLog(
+          'Unable to capture fixed-to-user-rotation before override: $e',
+        );
+      }
+
+      record = DeviceRotationRestoreRecord(
+        deviceId: deviceId,
+        capturedAt: DateTime.now().toUtc(),
+        userRotation: userRotation,
+        fixedToUserRotation: fixedToUserRotation,
+      );
+
+      await store.write(record);
+    }
+
+    await lockUserRotation(
+      deviceId,
+      transportId: transportId,
+      rotation: rotation,
+    );
+  }
+
+  Future<bool> releaseSessionRotationOverride(
+    String deviceId, {
+    int? transportId,
+  }) async {
+    final store = _DeviceRotationRestoreStore(_paths);
+    final record = await store.read(deviceId);
+    if (record == null) {
+      return false;
+    }
+
+    await restoreUserRotation(
+      deviceId,
+      transportId: transportId,
+      setting: const DeviceUserRotationSetting.free(),
+    );
+    await restoreFixedToUserRotation(
+      deviceId,
+      transportId: transportId,
+      setting: const DeviceFixedToUserRotationSetting.disabled(),
+    );
+    try {
+      await resetIgnoreOrientationRequest(deviceId, transportId: transportId);
+    } catch (e) {
+      _debugLog('Unable to reset ignore-orientation-request: $e');
+    }
+    await store.delete(deviceId);
+
+    return true;
+  }
+
+  Future<bool> repairPendingRotationOverride(
+    String deviceId, {
+    int? transportId,
+  }) {
+    return releaseSessionRotationOverride(deviceId, transportId: transportId);
   }
 
   Future<DeviceScreenSize?> _tryReadScreenSize(
@@ -2189,6 +2464,57 @@ class DevicePreviewService {
 
   void _debugLog(String message) {
     developer.log(message, name: 'DevicePreviewService');
+  }
+}
+
+class _DeviceRotationRestoreStore {
+  _DeviceRotationRestoreStore(this._paths);
+
+  final PlatformPaths _paths;
+
+  Future<DeviceRotationRestoreRecord?> read(String deviceId) async {
+    final file = _fileForDeviceId(deviceId);
+    if (!await file.exists()) {
+      return null;
+    }
+
+    final decoded = jsonDecode(await file.readAsString());
+    if (decoded is! Map) {
+      throw const FormatException('Invalid rotation restore record JSON.');
+    }
+
+    return DeviceRotationRestoreRecord.fromJson(
+      Map<String, Object?>.from(decoded),
+    );
+  }
+
+  Future<void> write(DeviceRotationRestoreRecord record) async {
+    await _directory.create(recursive: true);
+    final file = _fileForDeviceId(record.deviceId);
+    await file.writeAsString('${jsonEncode(record.toJson())}\n', flush: true);
+  }
+
+  Future<void> delete(String deviceId) async {
+    final file = _fileForDeviceId(deviceId);
+    try {
+      await file.delete();
+    } on FileSystemException catch (e) {
+      if (e.osError?.errorCode != 2) {
+        rethrow;
+      }
+    }
+  }
+
+  Directory get _directory =>
+      Directory(p.join(_paths.runtime, 'rotation_overrides'));
+
+  File _fileForDeviceId(String deviceId) {
+    return File(
+      p.join(
+        _directory.path,
+        DeviceRotationRestoreRecord.fileNameForDeviceId(deviceId),
+      ),
+    );
   }
 }
 
