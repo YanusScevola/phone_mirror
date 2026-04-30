@@ -2,6 +2,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:phone_mirror/features/mirror/presentation/phone_mirror_controller.dart';
+import 'package:phone_mirror/features/mirror/presentation/phone_mirror_screen.dart';
 import 'package:phone_mirror/features/runner/domain/connected_device.dart';
 
 void main() {
@@ -165,6 +166,24 @@ void main() {
         ).hasStartupBridgeFrame,
         isFalse,
       );
+    });
+  });
+
+  group('Preview rotation animation', () {
+    test('keeps right rotation direction across normalized wrap', () {
+      expect(previewRotationAnimationDelta(0.75, 0), 0.25);
+      expect(previewRotationAnimationDelta(1.0, 0.25), 0.25);
+    });
+
+    test('keeps left rotation direction across normalized wrap', () {
+      expect(previewRotationAnimationDelta(0, 0.75), -0.25);
+      expect(previewRotationAnimationDelta(1.0, 0.75), -0.25);
+    });
+
+    test('preserves normal quarter and half-turn deltas', () {
+      expect(previewRotationAnimationDelta(0, 0.25), 0.25);
+      expect(previewRotationAnimationDelta(0.25, 0), -0.25);
+      expect(previewRotationAnimationDelta(0, 0.5), 0.5);
     });
   });
 }

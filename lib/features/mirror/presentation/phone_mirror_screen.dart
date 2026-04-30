@@ -158,7 +158,9 @@ class _PreviewPhoneViewportState extends State<_PreviewPhoneViewport>
       return;
     }
     _startTurns = _animatedTurns;
-    _endTurns = widget.rotationTurns;
+    _endTurns =
+        _startTurns +
+        previewRotationAnimationDelta(_startTurns, widget.rotationTurns);
     _rotationController.forward(from: 0);
   }
 
@@ -223,6 +225,20 @@ class _PreviewPhoneViewportState extends State<_PreviewPhoneViewport>
       ),
     );
   }
+}
+
+double previewRotationAnimationDelta(double fromTurns, double toTurns) {
+  if (!fromTurns.isFinite || !toTurns.isFinite) {
+    return toTurns - fromTurns;
+  }
+
+  var delta = (toTurns - fromTurns).remainder(1);
+  if (delta < -0.5) {
+    delta += 1;
+  } else if (delta > 0.5) {
+    delta -= 1;
+  }
+  return delta;
 }
 
 class _PhonePreviewFrame extends StatelessWidget {
