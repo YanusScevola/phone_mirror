@@ -2,6 +2,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:phone_mirror/features/mirror/presentation/phone_mirror_controller.dart';
+import 'package:phone_mirror/features/runner/domain/connected_device.dart';
 
 void main() {
   group('PhoneMirrorState rotation metadata', () {
@@ -51,6 +52,76 @@ void main() {
       expect(portrait.swapsPreviewAxesForDisplayRotation(2), isFalse);
       expect(landscape.swapsPreviewAxesForDisplayRotation(0), isTrue);
       expect(landscape.swapsPreviewAxesForDisplayRotation(3), isFalse);
+    });
+
+    test(
+      'active mirror preview modes are tracked for rotation lock lifetime',
+      () {
+        const streaming = PhoneMirrorState(
+          devicePreviewMode: DevicePreviewMode.streaming,
+        );
+        const fallback = PhoneMirrorState(
+          devicePreviewMode: DevicePreviewMode.fallbackScreenshot,
+        );
+        const idle = PhoneMirrorState(
+          devicePreviewMode: DevicePreviewMode.idle,
+        );
+
+        expect(streaming.isMirrorPreviewActive, isTrue);
+        expect(fallback.isMirrorPreviewActive, isTrue);
+        expect(idle.isMirrorPreviewActive, isFalse);
+      },
+    );
+
+    test('active selected preview device preserves rotation override', () {
+      const selectedDevice = ConnectedDevice(
+        id: 'device-1',
+        name: 'Pixel',
+        status: DeviceConnectionStatus.available,
+        transportId: 10,
+      );
+      const otherDevice = ConnectedDevice(
+        id: 'device-2',
+        name: 'Tablet',
+        status: DeviceConnectionStatus.available,
+        transportId: 20,
+      );
+      const state = PhoneMirrorState(
+        devices: [selectedDevice, otherDevice],
+        selectedDeviceId: 'device-1',
+        devicePreviewMode: DevicePreviewMode.streaming,
+      );
+
+      expect(
+        state.shouldPreservePreviewRotationOverride(
+          selectedDevice.id,
+          transportId: selectedDevice.transportId,
+        ),
+        isTrue,
+      );
+      expect(
+        state.shouldPreservePreviewRotationOverride(
+          selectedDevice.id,
+          transportId: 99,
+        ),
+        isFalse,
+      );
+      expect(
+        state.shouldPreservePreviewRotationOverride(
+          otherDevice.id,
+          transportId: otherDevice.transportId,
+        ),
+        isFalse,
+      );
+      expect(
+        state
+            .copyWith(devicePreviewMode: DevicePreviewMode.unavailable)
+            .shouldPreservePreviewRotationOverride(
+              selectedDevice.id,
+              transportId: selectedDevice.transportId,
+            ),
+        isFalse,
+      );
     });
   });
 
