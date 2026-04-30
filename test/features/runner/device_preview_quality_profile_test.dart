@@ -69,16 +69,63 @@ Aborted
       expect(DevicePreviewDisplayRotation.scrcpyRotateStepsForDelta(0.25), 1);
       expect(DevicePreviewDisplayRotation.scrcpyRotateStepsForDelta(-0.25), 3);
     });
+
+    test('maps display rotation values to preview turns', () {
+      expect(DevicePreviewDisplayRotation.turnsFromRotation(0), 0);
+      expect(DevicePreviewDisplayRotation.turnsFromRotation(1), 0.25);
+      expect(DevicePreviewDisplayRotation.turnsFromRotation(2), 0.5);
+      expect(DevicePreviewDisplayRotation.turnsFromRotation(3), 0.75);
+      expect(DevicePreviewDisplayRotation.turnsFromRotation(-1), 0.75);
+      expect(DevicePreviewDisplayRotation.turnsFromRotation(5), 0.25);
+    });
+  });
+
+  group('DeviceDisplayRotation', () {
+    test('parses internal viewport orientation from dumpsys display', () {
+      const output = '''
+DISPLAY MANAGER (dumpsys display)
+  mViewports=[DisplayViewport{type=INTERNAL, valid=true, orientation=3, logicalFrame=Rect(0, 0 - 2340, 1080)}]
+''';
+
+      expect(DeviceDisplayRotation.fromDumpsysDisplay(output), 3);
+    });
+
+    test('parses display device rotation fallback from dumpsys display', () {
+      const output = '''
+DisplayDeviceInfo{"Built-in Screen": uniqueId="local:1", 1080 x 2340, rotation 1, type INTERNAL, state ON}
+''';
+
+      expect(DeviceDisplayRotation.fromDumpsysDisplay(output), 1);
+    });
+
+    test('parses window display rotation fallback', () {
+      const output = '''
+mGlobalConfiguration={1.0 winConfig={ mDisplayRotation=ROTATION_2 mRotation=ROTATION_2 }}
+''';
+
+      expect(DeviceDisplayRotation.fromDumpsysWindow(output), 2);
+    });
+
+    test('returns null when dumpsys output has no rotation', () {
+      expect(DeviceDisplayRotation.fromDumpsysDisplay('no rotation'), isNull);
+      expect(DeviceDisplayRotation.fromDumpsysWindow('no rotation'), isNull);
+    });
   });
 
   group('DeviceRotationWindowManagerCommands', () {
-    test('session lock uses only user rotation', () {
+    test('rotation request uses only user rotation', () {
       final commands =
-          DeviceRotationWindowManagerCommands.sessionUserRotationOverride(5);
+          DeviceRotationWindowManagerCommands.requestUserRotationOverride(5);
 
       expect(commands, [
         ['shell', 'wm', 'user-rotation', 'lock', '1'],
       ]);
+      expect(
+        DeviceRotationWindowManagerCommands.requestUserRotationOverride(-1),
+        [
+          ['shell', 'wm', 'user-rotation', 'lock', '3'],
+        ],
+      );
       expect(
         commands.any((command) => command.contains('fixed-to-user-rotation')),
         isFalse,
@@ -88,7 +135,7 @@ Aborted
 
     test('builds safe release commands for WindowManager blockers', () {
       final commands =
-          DeviceRotationWindowManagerCommands.safeReleaseSessionOverride();
+          DeviceRotationWindowManagerCommands.safeReleaseRotationRequest();
       final flatCommands = commands.expand((command) => command);
 
       expect(commands, [

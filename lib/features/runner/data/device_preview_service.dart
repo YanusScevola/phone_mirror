@@ -34,8 +34,72 @@ abstract final class DevicePreviewDisplayRotation {
     return rotation < 0 ? rotation + 4 : rotation;
   }
 
+  static double turnsFromRotation(int rotation) {
+    return _normalizeRotation(rotation) / 4;
+  }
+
   static int scrcpyRotateStepsForDelta(double deltaTurns) {
     return fromTurns(deltaTurns);
+  }
+
+  static int _normalizeRotation(int rotation) {
+    final normalized = rotation.remainder(4);
+    return normalized < 0 ? normalized + 4 : normalized;
+  }
+}
+
+abstract final class DeviceDisplayRotation {
+  static int? fromDumpsysDisplay(String output) {
+    for (final match in RegExp(
+      r'DisplayViewport\{[^}]*\}',
+    ).allMatches(output)) {
+      final viewport = match.group(0)!;
+      if (!viewport.contains('type=INTERNAL')) continue;
+
+      final rotation = _parseRotationValue(
+        RegExp(r'orientation=([0-3])').firstMatch(viewport)?.group(1),
+      );
+      if (rotation != null) {
+        return rotation;
+      }
+    }
+
+    for (final line in output.split('\n')) {
+      if (!line.contains('DisplayDeviceInfo{') ||
+          !line.contains('type INTERNAL')) {
+        continue;
+      }
+
+      final rotation = _parseRotationValue(
+        RegExp(r'rotation\s+([0-3])').firstMatch(line)?.group(1),
+      );
+      if (rotation != null) {
+        return rotation;
+      }
+    }
+
+    return _parseRotationValue(
+      RegExp(r'mCurrentOrientation=([0-3])').firstMatch(output)?.group(1),
+    );
+  }
+
+  static int? fromDumpsysWindow(String output) {
+    return _parseRotationValue(
+          RegExp(
+            r'mDisplayRotation=ROTATION_([0-3])',
+          ).firstMatch(output)?.group(1),
+        ) ??
+        _parseRotationValue(
+          RegExp(r'mRotation=ROTATION_([0-3])').firstMatch(output)?.group(1),
+        );
+  }
+
+  static int? _parseRotationValue(String? value) {
+    final rotation = int.tryParse(value ?? '');
+    if (rotation == null || rotation < 0 || rotation > 3) {
+      return null;
+    }
+    return rotation;
   }
 }
 
@@ -77,11 +141,11 @@ abstract final class DeviceRotationWindowManagerCommands {
     return const ['shell', 'wm', 'set-ignore-orientation-request', 'false'];
   }
 
-  static List<List<String>> sessionUserRotationOverride(int rotation) {
+  static List<List<String>> requestUserRotationOverride(int rotation) {
     return [lockUserRotation(rotation)];
   }
 
-  static List<List<String>> safeReleaseSessionOverride() {
+  static List<List<String>> safeReleaseRotationRequest() {
     return [
       restoreUserRotation(const DeviceUserRotationSetting.free()),
       restoreFixedToUserRotation(
@@ -92,8 +156,7 @@ abstract final class DeviceRotationWindowManagerCommands {
   }
 
   static int _normalizeRotation(int rotation) {
-    final normalized = rotation.remainder(4);
-    return normalized < 0 ? normalized + 4 : normalized;
+    return DevicePreviewDisplayRotation.fromTurns(rotation / 4);
   }
 }
 
@@ -1836,6 +1899,36 @@ class DevicePreviewService {
     );
   }
 
+  Future<int> readDisplayRotation(String deviceId, {int? transportId}) async {
+    final displayOutput = await _runAdb(deviceId, [
+      'shell',
+      'dumpsys',
+      'display',
+    ], transportId: transportId);
+    final displayRotation = DeviceDisplayRotation.fromDumpsysDisplay(
+      displayOutput,
+    );
+    if (displayRotation != null) {
+      return displayRotation;
+    }
+
+    final windowOutput = await _runAdb(deviceId, [
+      'shell',
+      'dumpsys',
+      'window',
+    ], transportId: transportId);
+    final windowRotation = DeviceDisplayRotation.fromDumpsysWindow(
+      windowOutput,
+    );
+    if (windowRotation != null) {
+      return windowRotation;
+    }
+
+    throw FormatException(
+      'Could not parse display rotation from dumpsys output.',
+    );
+  }
+
   Future<DeviceUserRotationSetting> readUserRotation(
     String deviceId, {
     int? transportId,
@@ -1909,7 +2002,7 @@ class DevicePreviewService {
     );
   }
 
-  Future<void> applySessionUserRotationForPreview(
+  Future<void> requestUserRotationForPreview(
     String deviceId, {
     int? transportId,
     required int rotation,
@@ -1964,7 +2057,7 @@ class DevicePreviewService {
     );
   }
 
-  Future<bool> releaseSessionRotationOverride(
+  Future<bool> releaseRotationRequest(
     String deviceId, {
     int? transportId,
   }) async {
@@ -1998,7 +2091,7 @@ class DevicePreviewService {
     String deviceId, {
     int? transportId,
   }) {
-    return releaseSessionRotationOverride(deviceId, transportId: transportId);
+    return releaseRotationRequest(deviceId, transportId: transportId);
   }
 
   Future<DeviceScreenSize?> _tryReadScreenSize(

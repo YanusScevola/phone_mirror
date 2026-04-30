@@ -156,6 +156,10 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
       const Duration(seconds: 3),
       (_) => refreshDevices(),
     );
+    _displayRotationPoller = Timer.periodic(
+      _displayRotationPollInterval,
+      (_) => unawaited(_pollDisplayRotation()),
+    );
     if (NativeMirrorController.isSupported) {
       _nativePreviewVideoConnectedSub = NativeMirrorController
           .nativePreviewVideoConnected
@@ -205,6 +209,7 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
   Timer? _devicePoller;
   Timer? _screenshotPreviewTimer;
   Timer? _previewRetryTimer;
+  Timer? _displayRotationPoller;
   StreamSubscription<NativeMirrorVideoConnection>?
   _nativePreviewVideoConnectedSub;
   StreamSubscription<NativeMirrorPointerEvent>? _nativePreviewPointerSub;
@@ -220,9 +225,11 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
   DateTime? _lastPreviewProfileChangeAt;
   Future<void> _previewPointerQueue = Future<void>.value();
   Future<void> _deviceRotationQueue = Future<void>.value();
+  bool _isPollingDisplayRotation = false;
   String? _rotationOverrideDeviceId;
   int? _rotationOverrideTransportId;
   int _rotationOverrideGeneration = 0;
+  bool _isRotationRequestInFlight = false;
   DeviceScreenSize? _previewAdbInputScreenSize;
   String? _previewAdbInputDeviceId;
   int? _previewAdbInputTransportId;
@@ -256,6 +263,7 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
   static const _wheelTouchEndDelay = Duration(milliseconds: 80);
   static const _adbScrollDebounce = Duration(milliseconds: 90);
   static const _rotationPreviewRestartDelay = Duration(milliseconds: 250);
+  static const _displayRotationPollInterval = Duration(milliseconds: 600);
   static const _scrcpyRecoveryPlan = ScrcpyEncoderRecoveryPlan();
 
   DevicePreviewRendererKind get _defaultPreviewRenderer => Platform.isMacOS
@@ -656,6 +664,7 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
   @override
   void dispose() {
     _devicePoller?.cancel();
+    _displayRotationPoller?.cancel();
     _cancelPreviewRetry();
     _nativePreviewVideoConnectedSub?.cancel();
     _nativePreviewPointerSub?.cancel();
@@ -999,23 +1008,45 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
     double turns, {
     bool forceDeviceRotation = false,
   }) async {
-    int? sessionRotationGeneration;
-    var releaseSessionRotation = false;
+    int? rotationRequestGeneration;
+    var releaseRotationRequest = false;
+    var displayRotation = DevicePreviewDisplayRotation.fromTurns(turns);
+    var startedRotationRequest = false;
     try {
       if (forceDeviceRotation) {
-        sessionRotationGeneration = await _applySessionDeviceRotation(
+        startedRotationRequest = true;
+        _isRotationRequestInFlight = true;
+        rotationRequestGeneration = await _requestDeviceRotationForPreview(
           device,
-          turns,
+          displayRotation,
         );
         if (_isPreviewSessionStale(sessionId, device.id)) {
-          releaseSessionRotation = true;
+          releaseRotationRequest = true;
           return;
         }
-        if (sessionRotationGeneration != null) {
-          await Future<void>.delayed(_rotationPreviewRestartDelay);
+        if (rotationRequestGeneration != null) {
+          final observedRotation = await _waitForDisplayRotation(
+            sessionId,
+            device,
+            displayRotation,
+          );
           if (_isPreviewSessionStale(sessionId, device.id)) {
-            releaseSessionRotation = true;
+            releaseRotationRequest = true;
             return;
+          }
+          if (observedRotation != null) {
+            displayRotation = observedRotation;
+            state = state.copyWith(
+              rotationTurns: DevicePreviewDisplayRotation.turnsFromRotation(
+                observedRotation,
+              ),
+            );
+          } else {
+            await Future<void>.delayed(_rotationPreviewRestartDelay);
+            if (_isPreviewSessionStale(sessionId, device.id)) {
+              releaseRotationRequest = true;
+              return;
+            }
           }
         }
       }
@@ -1025,39 +1056,40 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
         device,
         renderer: state.devicePreviewRenderer ?? _defaultPreviewRenderer,
         videoEncoder: _preferredScrcpyVideoEncoder(device),
-        displayRotation: DevicePreviewDisplayRotation.fromTurns(turns),
+        displayRotation: displayRotation,
       );
 
-      if (sessionRotationGeneration != null &&
-          !_isDevicePreviewActiveFor(device)) {
-        releaseSessionRotation = true;
+      if (rotationRequestGeneration != null) {
+        releaseRotationRequest = true;
       }
     } catch (_) {
-      releaseSessionRotation = true;
+      releaseRotationRequest = true;
       rethrow;
     } finally {
-      if (releaseSessionRotation && sessionRotationGeneration != null) {
+      if (releaseRotationRequest && rotationRequestGeneration != null) {
         await _releaseRotationOverrideForDevice(
           device.id,
           transportId: device.transportId,
-          generation: sessionRotationGeneration,
+          generation: rotationRequestGeneration,
         );
+      }
+      if (startedRotationRequest) {
+        _isRotationRequestInFlight = false;
       }
     }
   }
 
-  Future<int?> _applySessionDeviceRotation(
+  Future<int?> _requestDeviceRotationForPreview(
     ConnectedDevice device,
-    double turns,
+    int rotation,
   ) {
-    final rotation = DevicePreviewDisplayRotation.fromTurns(turns);
     final generation = _rotationOverrideGeneration + 1;
     _rotationOverrideGeneration = generation;
     _rotationOverrideDeviceId = device.id;
     _rotationOverrideTransportId = device.transportId;
     return _queueDeviceRotationTask(() async {
       try {
-        await DevicePreviewService(_paths).applySessionUserRotationForPreview(
+        await DevicePreviewService(_paths).requestUserRotationForPreview(
           device.id,
           transportId: device.transportId,
           rotation: rotation,
@@ -1078,15 +1110,105 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
     });
   }
 
-  bool _isDevicePreviewActiveFor(ConnectedDevice device) {
+  Future<int?> _waitForDisplayRotation(
+    int sessionId,
+    ConnectedDevice device,
+    int targetRotation,
+  ) async {
+    final deadline = DateTime.now().add(const Duration(milliseconds: 900));
+    int? lastObservedRotation;
+
+    while (DateTime.now().isBefore(deadline) &&
+        !_isPreviewSessionStale(sessionId, device.id)) {
+      try {
+        final rotation = await DevicePreviewService(
+          _paths,
+        ).readDisplayRotation(device.id, transportId: device.transportId);
+        lastObservedRotation = rotation;
+        if (rotation == targetRotation) {
+          return rotation;
+        }
+      } catch (e, st) {
+        _logDeviceRotationFailure(e, st);
+        return lastObservedRotation;
+      }
+
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+    }
+
+    return lastObservedRotation;
+  }
+
+  Future<void> _pollDisplayRotation() async {
+    if (_isPollingDisplayRotation) {
+      return;
+    }
+
+    final device = state.selectedDevice;
+    if (device == null ||
+        !device.isAvailable ||
+        !_shouldPollDisplayRotation ||
+        (_isRotationRequestInFlight &&
+            _rotationOverrideDeviceId == device.id)) {
+      return;
+    }
+
+    _isPollingDisplayRotation = true;
+    try {
+      final rotation = await DevicePreviewService(
+        _paths,
+      ).readDisplayRotation(device.id, transportId: device.transportId);
+      await _syncPreviewToObservedDisplayRotation(device, rotation);
+    } catch (e, st) {
+      if (_isAdbDeviceNotFoundError(e)) {
+        return;
+      }
+      _logDeviceRotationFailure(e, st);
+    } finally {
+      _isPollingDisplayRotation = false;
+    }
+  }
+
+  Future<void> _syncPreviewToObservedDisplayRotation(
+    ConnectedDevice device,
+    int rotation,
+  ) async {
     final selectedDevice = state.selectedDevice;
     if (selectedDevice == null ||
         !selectedDevice.isAvailable ||
         selectedDevice.id != device.id ||
-        selectedDevice.transportId != device.transportId) {
-      return false;
+        selectedDevice.transportId != device.transportId ||
+        !_shouldPollDisplayRotation) {
+      return;
     }
 
+    if (DevicePreviewDisplayRotation.fromTurns(state.rotationTurns) ==
+        rotation) {
+      return;
+    }
+
+    state = state.copyWith(
+      rotationTurns: DevicePreviewDisplayRotation.turnsFromRotation(rotation),
+    );
+
+    if (state.devicePreviewMode != DevicePreviewMode.streaming) {
+      return;
+    }
+
+    _previewSessionId++;
+    _previewDeviceId = device.id;
+    _previewDeviceTransportId = device.transportId;
+    final sessionId = _previewSessionId;
+    await _startStreamingPreview(
+      sessionId,
+      device,
+      renderer: state.devicePreviewRenderer ?? _defaultPreviewRenderer,
+      videoEncoder: _preferredScrcpyVideoEncoder(device),
+      displayRotation: rotation,
+    );
+  }
+
+  bool get _shouldPollDisplayRotation {
     return switch (state.devicePreviewMode) {
       DevicePreviewMode.streaming ||
       DevicePreviewMode.fallbackScreenshot => true,
@@ -1113,7 +1235,10 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
   ) async {
     for (final device in devices) {
       if (!device.isAvailable) continue;
-      if (device.id == _rotationOverrideDeviceId) continue;
+      if (_isRotationRequestInFlight &&
+          device.id == _rotationOverrideDeviceId) {
+        continue;
+      }
       await _releaseRotationOverrideForDevice(
         device.id,
         transportId: device.transportId,
