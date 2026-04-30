@@ -54,4 +54,101 @@ Aborted
       expect(DevicePreviewService.isScrcpyEncoderCrash(message), isTrue);
     });
   });
+
+  group('DeviceUserRotationSetting', () {
+    test('parses locked user rotation output', () {
+      final setting = DeviceUserRotationSetting.parse('lock 3\n');
+
+      expect(setting.mode, DeviceUserRotationMode.locked);
+      expect(setting.rotation, 3);
+      expect(setting.toAdbUserRotationArgs(), ['lock', '3']);
+    });
+
+    test('parses free user rotation output', () {
+      final setting = DeviceUserRotationSetting.parse('free\n');
+
+      expect(setting.mode, DeviceUserRotationMode.free);
+      expect(setting.rotation, isNull);
+      expect(setting.toAdbUserRotationArgs(), ['free']);
+    });
+
+    test('normalizes preview turns to Android rotation values', () {
+      expect(DeviceUserRotationSetting.normalizeRotation(0), 0);
+      expect(DeviceUserRotationSetting.normalizeRotation(0.25), 1);
+      expect(DeviceUserRotationSetting.normalizeRotation(0.5), 2);
+      expect(DeviceUserRotationSetting.normalizeRotation(0.75), 3);
+      expect(DeviceUserRotationSetting.normalizeRotation(-0.25), 3);
+      expect(DeviceUserRotationSetting.normalizeRotation(1.25), 1);
+    });
+  });
+
+  group('DeviceFixedToUserRotationSetting', () {
+    test('parses enabled fixed rotation output', () {
+      final setting = DeviceFixedToUserRotationSetting.parse('enabled\n');
+
+      expect(setting.mode, DeviceFixedToUserRotationMode.enabled);
+      expect(setting.toAdbFixedToUserRotationArg(), 'enabled');
+    });
+
+    test('parses default fixed rotation output', () {
+      final setting = DeviceFixedToUserRotationSetting.parse('default\n');
+
+      expect(setting.mode, DeviceFixedToUserRotationMode.systemDefault);
+      expect(setting.toAdbFixedToUserRotationArg(), 'default');
+    });
+  });
+
+  group('ScrcpyEncoderRecoveryPlan', () {
+    test('lowers profile before changing encoder', () {
+      const plan = ScrcpyEncoderRecoveryPlan();
+
+      final action = plan.next(
+        currentProfile: DevicePreviewQualityProfile.quality,
+        softwareEncoderPreferred: false,
+      );
+
+      expect(action.kind, ScrcpyEncoderRecoveryKind.lowerProfile);
+      expect(action.profile, DevicePreviewQualityProfile.balanced);
+      expect(action.videoEncoder, isNull);
+    });
+
+    test('keeps software encoder while lowering profile', () {
+      const plan = ScrcpyEncoderRecoveryPlan();
+
+      final action = plan.next(
+        currentProfile: DevicePreviewQualityProfile.fast,
+        softwareEncoderPreferred: true,
+      );
+
+      expect(action.kind, ScrcpyEncoderRecoveryKind.lowerProfile);
+      expect(action.profile, DevicePreviewQualityProfile.ultraFast);
+      expect(action.videoEncoder, ScrcpyEncoderRecoveryPlan.softwareAvcEncoder);
+    });
+
+    test('switches to software encoder after reaching lowest profile', () {
+      const plan = ScrcpyEncoderRecoveryPlan();
+
+      final action = plan.next(
+        currentProfile: DevicePreviewQualityProfile.ultraFast,
+        softwareEncoderPreferred: false,
+      );
+
+      expect(action.kind, ScrcpyEncoderRecoveryKind.softwareEncoder);
+      expect(action.profile, DevicePreviewQualityProfile.ultraFast);
+      expect(action.videoEncoder, ScrcpyEncoderRecoveryPlan.softwareAvcEncoder);
+    });
+
+    test('falls back to screenrecord after software encoder also fails', () {
+      const plan = ScrcpyEncoderRecoveryPlan();
+
+      final action = plan.next(
+        currentProfile: DevicePreviewQualityProfile.ultraFast,
+        softwareEncoderPreferred: true,
+      );
+
+      expect(action.kind, ScrcpyEncoderRecoveryKind.screenrecordFallback);
+      expect(action.profile, DevicePreviewQualityProfile.ultraFast);
+      expect(action.videoEncoder, isNull);
+    });
+  });
 }

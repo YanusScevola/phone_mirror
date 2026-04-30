@@ -27,6 +27,107 @@ class DeviceScreenSize {
   final int height;
 }
 
+enum DeviceUserRotationMode { free, locked }
+
+class DeviceUserRotationSetting {
+  const DeviceUserRotationSetting.free()
+    : mode = DeviceUserRotationMode.free,
+      rotation = null;
+
+  const DeviceUserRotationSetting.locked(int this.rotation)
+    : assert(rotation >= 0 && rotation <= 3),
+      mode = DeviceUserRotationMode.locked;
+
+  final DeviceUserRotationMode mode;
+  final int? rotation;
+
+  static DeviceUserRotationSetting parse(String output) {
+    final normalized = output.trim().toLowerCase();
+    final parts = normalized
+        .split(RegExp(r'\s+'))
+        .where((part) => part.isNotEmpty)
+        .toList(growable: false);
+
+    if (parts.isEmpty) {
+      throw const FormatException('Empty user rotation output.');
+    }
+
+    return switch (parts.first) {
+      'free' => const DeviceUserRotationSetting.free(),
+      'lock' ||
+      'locked' => DeviceUserRotationSetting.locked(_parseRotation(parts)),
+      _ => throw FormatException('Unknown user rotation output: $output'),
+    };
+  }
+
+  static int normalizeRotation(double turns) {
+    final quarterTurns = turns * 4;
+    return quarterTurns.round() % 4;
+  }
+
+  List<String> toAdbUserRotationArgs() {
+    return switch (mode) {
+      DeviceUserRotationMode.free => const ['free'],
+      DeviceUserRotationMode.locked => ['lock', '${rotation ?? 0}'],
+    };
+  }
+
+  static int _parseRotation(List<String> parts) {
+    if (parts.length < 2) {
+      return 0;
+    }
+    final rotation = int.tryParse(parts[1]);
+    if (rotation == null || rotation < 0 || rotation > 3) {
+      throw FormatException('Invalid user rotation: ${parts[1]}');
+    }
+    return rotation;
+  }
+}
+
+enum DeviceFixedToUserRotationMode { enabled, disabled, systemDefault }
+
+class DeviceFixedToUserRotationSetting {
+  const DeviceFixedToUserRotationSetting.enabled()
+    : mode = DeviceFixedToUserRotationMode.enabled;
+
+  const DeviceFixedToUserRotationSetting.disabled()
+    : mode = DeviceFixedToUserRotationMode.disabled;
+
+  const DeviceFixedToUserRotationSetting.systemDefault()
+    : mode = DeviceFixedToUserRotationMode.systemDefault;
+
+  final DeviceFixedToUserRotationMode mode;
+
+  static DeviceFixedToUserRotationSetting parse(String output) {
+    final normalized = output.trim().toLowerCase();
+    final parts = normalized
+        .split(RegExp(r'\s+'))
+        .where((part) => part.isNotEmpty)
+        .toList(growable: false);
+
+    if (parts.isEmpty) {
+      throw const FormatException('Empty fixed-to-user-rotation output.');
+    }
+
+    return switch (parts.first) {
+      'enabled' => const DeviceFixedToUserRotationSetting.enabled(),
+      'disabled' => const DeviceFixedToUserRotationSetting.disabled(),
+      'default' => const DeviceFixedToUserRotationSetting.systemDefault(),
+      _ => throw FormatException(
+        'Unknown fixed-to-user-rotation output: $output',
+      ),
+    };
+  }
+
+  String toAdbFixedToUserRotationArg() {
+    return switch (mode) {
+      DeviceFixedToUserRotationMode.enabled => 'enabled',
+      DeviceFixedToUserRotationMode.disabled => 'disabled',
+      DeviceFixedToUserRotationMode.systemDefault => 'default',
+    };
+  }
+}
+
 extension DevicePreviewQualityProfileX on DevicePreviewQualityProfile {
   int get maxSize => switch (this) {
     DevicePreviewQualityProfile.ultraFast => 360,
@@ -62,6 +163,58 @@ extension DevicePreviewQualityProfileX on DevicePreviewQualityProfile {
     DevicePreviewQualityProfile.balanced => DevicePreviewQualityProfile.fast,
     DevicePreviewQualityProfile.quality => DevicePreviewQualityProfile.balanced,
   };
+}
+
+enum ScrcpyEncoderRecoveryKind {
+  lowerProfile,
+  softwareEncoder,
+  screenrecordFallback,
+}
+
+class ScrcpyEncoderRecoveryAction {
+  const ScrcpyEncoderRecoveryAction({
+    required this.kind,
+    required this.profile,
+    this.videoEncoder,
+  });
+
+  final ScrcpyEncoderRecoveryKind kind;
+  final DevicePreviewQualityProfile profile;
+  final String? videoEncoder;
+}
+
+class ScrcpyEncoderRecoveryPlan {
+  const ScrcpyEncoderRecoveryPlan();
+
+  static const softwareAvcEncoder = 'c2.android.avc.encoder';
+
+  ScrcpyEncoderRecoveryAction next({
+    required DevicePreviewQualityProfile currentProfile,
+    required bool softwareEncoderPreferred,
+  }) {
+    final fasterProfile = currentProfile.fasterProfile;
+    if (fasterProfile != null) {
+      return ScrcpyEncoderRecoveryAction(
+        kind: ScrcpyEncoderRecoveryKind.lowerProfile,
+        profile: fasterProfile,
+        videoEncoder: softwareEncoderPreferred ? softwareAvcEncoder : null,
+      );
+    }
+
+    if (!softwareEncoderPreferred) {
+      return ScrcpyEncoderRecoveryAction(
+        kind: ScrcpyEncoderRecoveryKind.softwareEncoder,
+        profile: currentProfile,
+        videoEncoder: softwareAvcEncoder,
+      );
+    }
+
+    return ScrcpyEncoderRecoveryAction(
+      kind: ScrcpyEncoderRecoveryKind.screenrecordFallback,
+      profile: currentProfile,
+      videoEncoder: null,
+    );
+  }
 }
 
 class DevicePreviewStreamSession {
@@ -459,7 +612,9 @@ class DevicePreviewService {
     DevicePreviewQualityProfile profile = DevicePreviewQualityProfile.balanced,
     DevicePreviewRendererKind preferredRenderer =
         DevicePreviewRendererKind.streamingPlayer,
+    String? videoEncoder,
     bool forceScreenrecord = false,
+    int? displayRotation,
     bool allowScreenrecordFallback = true,
   }) async {
     if (forceScreenrecord) {
@@ -467,6 +622,7 @@ class DevicePreviewService {
         deviceId,
         transportId: transportId,
         preferredRenderer: preferredRenderer,
+        displayRotation: displayRotation,
       );
     }
 
@@ -476,6 +632,8 @@ class DevicePreviewService {
         transportId: transportId,
         profile: profile,
         preferredRenderer: preferredRenderer,
+        videoEncoder: videoEncoder,
+        displayRotation: displayRotation,
       );
     } catch (e) {
       if (allowScreenrecordFallback && isScrcpyEncoderCrash(e)) {
@@ -483,6 +641,7 @@ class DevicePreviewService {
           deviceId,
           transportId: transportId,
           preferredRenderer: preferredRenderer,
+          displayRotation: displayRotation,
         );
       }
       rethrow;
@@ -509,6 +668,8 @@ class DevicePreviewService {
     int? transportId,
     required DevicePreviewQualityProfile profile,
     required DevicePreviewRendererKind preferredRenderer,
+    String? videoEncoder,
+    int? displayRotation,
   }) async {
     final adbPath = _adbPath;
     final localJarPath = await _ensureScrcpyServerAsset();
@@ -532,14 +693,21 @@ class DevicePreviewService {
       deviceId,
       transportId: transportId,
     );
+    final displayScreenSize = _screenSizeForRotation(
+      screenSize,
+      displayRotation,
+    );
 
     final maxVideoSize = Platform.isMacOS ? profile.maxSize : 720;
-    final streamSize = screenSize == null
+    final streamSize = displayScreenSize == null
+        ? null
+        : _scaledVideoSize(displayScreenSize, maxLongSide: maxVideoSize);
+    final frameSize = screenSize == null
         ? null
         : _scaledVideoSize(screenSize, maxLongSide: maxVideoSize);
-    final streamAspectRatio = streamSize == null
+    final frameAspectRatio = frameSize == null
         ? null
-        : streamSize.width / streamSize.height;
+        : frameSize.width / frameSize.height;
 
     Future<void> cleanup() async {
       stopped = true;
@@ -627,6 +795,8 @@ class DevicePreviewService {
         'raw_stream=true',
         if (nativeDirect) 'send_dummy_byte=true',
         'video_codec=h264',
+        if (videoEncoder != null && videoEncoder.isNotEmpty)
+          'video_encoder=$videoEncoder',
         'max_size=${Platform.isMacOS ? profile.maxSize : 720}',
         'video_bit_rate=${Platform.isMacOS ? profile.videoBitRate : 4000000}',
         'max_fps=${Platform.isMacOS ? profile.maxFps : 60}',
@@ -636,7 +806,9 @@ class DevicePreviewService {
       _debugLog(
         'scrcpy startup renderer=$preferredRenderer rawStream=true control=true '
         'port=$localPort socket=$socketName scidHex=$scidHex '
-        'profile=${profile.label}/${profile.maxSize}/${profile.videoBitRate}/${profile.maxFps}',
+        'profile=${profile.label}/${profile.maxSize}/${profile.videoBitRate}/${profile.maxFps} '
+        'encoder=${videoEncoder ?? 'device-default'} '
+        'displayRotation=${displayRotation ?? 0}',
       );
 
       serverProcess = await Process.start(
@@ -674,12 +846,13 @@ class DevicePreviewService {
       if (nativeDirect) {
         return DevicePreviewStreamSession._(
           uri: null,
-          backendName: 'scrcpy-native/${profile.label}',
+          backendName:
+              'scrcpy-native/${profile.label}${_scrcpyEncoderBackendSuffix(videoEncoder)}',
           preferredRenderer: preferredRenderer,
-          aspectRatio: streamAspectRatio,
+          aspectRatio: frameAspectRatio,
           videoWidth: streamSize?.width,
           videoHeight: streamSize?.height,
-          adbInputScreenSize: screenSize,
+          adbInputScreenSize: displayScreenSize ?? screenSize,
           nativeStreamHost: InternetAddress.loopbackIPv4.address,
           nativeStreamPort: localPort,
           errors: errors.stream,
@@ -777,12 +950,13 @@ class DevicePreviewService {
         uri: Uri.parse(
           'http://${httpServer.address.address}:${httpServer.port}/preview.h264',
         ),
-        backendName: 'scrcpy-player/${profile.label}',
+        backendName:
+            'scrcpy-player/${profile.label}${_scrcpyEncoderBackendSuffix(videoEncoder)}',
         preferredRenderer: preferredRenderer,
-        aspectRatio: streamAspectRatio,
+        aspectRatio: frameAspectRatio,
         videoWidth: streamSize?.width,
         videoHeight: streamSize?.height,
-        adbInputScreenSize: screenSize,
+        adbInputScreenSize: displayScreenSize ?? screenSize,
         nativeStreamHost: null,
         nativeStreamPort: null,
         errors: errors.stream,
@@ -937,21 +1111,31 @@ class DevicePreviewService {
     String deviceId, {
     int? transportId,
     required DevicePreviewRendererKind preferredRenderer,
+    int? displayRotation,
   }) {
     final nativeDirect =
         Platform.isMacOS &&
         preferredRenderer == DevicePreviewRendererKind.nativeDirect;
 
     if (nativeDirect) {
-      return _startNativeScreenrecordStream(deviceId, transportId: transportId);
+      return _startNativeScreenrecordStream(
+        deviceId,
+        transportId: transportId,
+        displayRotation: displayRotation,
+      );
     }
 
-    return _startHttpScreenrecordStream(deviceId, transportId: transportId);
+    return _startHttpScreenrecordStream(
+      deviceId,
+      transportId: transportId,
+      displayRotation: displayRotation,
+    );
   }
 
   Future<DevicePreviewStreamSession> _startNativeScreenrecordStream(
     String deviceId, {
     int? transportId,
+    int? displayRotation,
   }) async {
     final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
 
@@ -959,11 +1143,15 @@ class DevicePreviewService {
       deviceId,
       transportId: transportId,
     );
+    final displayScreenSize = _screenSizeForRotation(
+      controlScreenSize,
+      displayRotation,
+    );
 
     final profiles = await _screenrecordProfiles(
       deviceId,
       transportId: transportId,
-      screenSize: controlScreenSize,
+      screenSize: displayScreenSize ?? controlScreenSize,
     );
 
     final primaryProfile = profiles.isEmpty ? null : profiles.first;
@@ -1097,6 +1285,10 @@ class DevicePreviewService {
             if (stopped || clientClosed || wasExpectedStop) return;
 
             if (emittedFrameData) {
+              _debugLog(
+                'ADB screenrecord native chunk ended; restarting. '
+                'Android screenrecord is time-limited to about 180 seconds.',
+              );
               await Future<void>.delayed(const Duration(milliseconds: 80));
               break;
             }
@@ -1149,22 +1341,23 @@ class DevicePreviewService {
     return DevicePreviewStreamSession._(
       uri: null,
       preferredRenderer: DevicePreviewRendererKind.nativeDirect,
-      aspectRatio: primaryProfile == null
+      aspectRatio: controlScreenSize == null
           ? null
-          : primaryProfile.width / primaryProfile.height,
+          : controlScreenSize.width / controlScreenSize.height,
       videoWidth: primaryProfile?.width,
       videoHeight: primaryProfile?.height,
-      adbInputScreenSize: controlScreenSize,
+      adbInputScreenSize: displayScreenSize ?? controlScreenSize,
       backendName: controlHandle == null
-          ? 'screenrecord-native'
-          : 'screenrecord-native/control',
+          ? 'screenrecord-native/limited-180s'
+          : 'screenrecord-native/control/limited-180s',
       nativeStreamHost: server.address.address,
       nativeStreamPort: server.port,
       errors: errors.stream,
       controlHost: controlHandle?.host,
       controlPort: controlHandle?.port,
-      controlInputWidth: controlScreenSize?.width,
-      controlInputHeight: controlScreenSize?.height,
+      controlInputWidth: displayScreenSize?.width ?? controlScreenSize?.width,
+      controlInputHeight:
+          displayScreenSize?.height ?? controlScreenSize?.height,
       forceControlInputSize: true,
       controlClient: controlHandle?.client,
       stop: stop,
@@ -1174,6 +1367,7 @@ class DevicePreviewService {
   Future<DevicePreviewStreamSession> _startHttpScreenrecordStream(
     String deviceId, {
     int? transportId,
+    int? displayRotation,
   }) async {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
 
@@ -1181,11 +1375,15 @@ class DevicePreviewService {
       deviceId,
       transportId: transportId,
     );
+    final displayScreenSize = _screenSizeForRotation(
+      inputScreenSize,
+      displayRotation,
+    );
 
     final profiles = await _screenrecordProfiles(
       deviceId,
       transportId: transportId,
-      screenSize: inputScreenSize,
+      screenSize: displayScreenSize ?? inputScreenSize,
     );
 
     final primaryProfile = profiles.isEmpty ? null : profiles.first;
@@ -1308,6 +1506,10 @@ class DevicePreviewService {
                   if (stopped || requestClosed || wasExpectedStop) return;
 
                   if (emittedFrameData) {
+                    _debugLog(
+                      'ADB screenrecord chunk ended; restarting. '
+                      'Android screenrecord is time-limited to about 180 seconds.',
+                    );
                     break;
                   }
 
@@ -1354,13 +1556,13 @@ class DevicePreviewService {
         'http://${server.address.address}:${server.port}/preview.h264',
       ),
       preferredRenderer: DevicePreviewRendererKind.streamingPlayer,
-      aspectRatio: primaryProfile == null
+      aspectRatio: inputScreenSize == null
           ? null
-          : primaryProfile.width / primaryProfile.height,
+          : inputScreenSize.width / inputScreenSize.height,
       videoWidth: primaryProfile?.width,
       videoHeight: primaryProfile?.height,
-      adbInputScreenSize: inputScreenSize,
-      backendName: 'screenrecord',
+      adbInputScreenSize: displayScreenSize ?? inputScreenSize,
+      backendName: 'screenrecord/limited-180s',
       errors: errors.stream,
       controlHost: null,
       controlPort: null,
@@ -1440,6 +1642,90 @@ class DevicePreviewService {
     );
   }
 
+  Future<DeviceUserRotationSetting> readUserRotation(
+    String deviceId, {
+    int? transportId,
+  }) async {
+    final output = await _runAdb(deviceId, [
+      'shell',
+      'cmd',
+      'window',
+      'user-rotation',
+    ], transportId: transportId);
+
+    return DeviceUserRotationSetting.parse(output);
+  }
+
+  Future<void> lockUserRotation(
+    String deviceId, {
+    int? transportId,
+    required int rotation,
+  }) async {
+    await _runAdb(deviceId, [
+      'shell',
+      'cmd',
+      'window',
+      'user-rotation',
+      'lock',
+      '${rotation % 4}',
+    ], transportId: transportId);
+  }
+
+  Future<DeviceFixedToUserRotationSetting> readFixedToUserRotation(
+    String deviceId, {
+    int? transportId,
+  }) async {
+    final output = await _runAdb(deviceId, [
+      'shell',
+      'cmd',
+      'window',
+      'fixed-to-user-rotation',
+    ], transportId: transportId);
+
+    return DeviceFixedToUserRotationSetting.parse(output);
+  }
+
+  Future<void> enableFixedToUserRotation(
+    String deviceId, {
+    int? transportId,
+  }) async {
+    await _runAdb(deviceId, [
+      'shell',
+      'cmd',
+      'window',
+      'fixed-to-user-rotation',
+      'enabled',
+    ], transportId: transportId);
+  }
+
+  Future<void> restoreFixedToUserRotation(
+    String deviceId, {
+    int? transportId,
+    required DeviceFixedToUserRotationSetting setting,
+  }) async {
+    await _runAdb(deviceId, [
+      'shell',
+      'cmd',
+      'window',
+      'fixed-to-user-rotation',
+      setting.toAdbFixedToUserRotationArg(),
+    ], transportId: transportId);
+  }
+
+  Future<void> restoreUserRotation(
+    String deviceId, {
+    int? transportId,
+    required DeviceUserRotationSetting setting,
+  }) async {
+    await _runAdb(deviceId, [
+      'shell',
+      'cmd',
+      'window',
+      'user-rotation',
+      ...setting.toAdbUserRotationArgs(),
+    ], transportId: transportId);
+  }
+
   Future<DeviceScreenSize?> _tryReadScreenSize(
     String deviceId, {
     int? transportId,
@@ -1456,6 +1742,23 @@ class DevicePreviewService {
       _debugLog('Unable to read device size for preview geometry: $e');
       return null;
     }
+  }
+
+  DeviceScreenSize? _screenSizeForRotation(
+    DeviceScreenSize? screenSize,
+    int? displayRotation,
+  ) {
+    if (screenSize == null) {
+      return null;
+    }
+
+    final rotation = (displayRotation ?? 0) % 4;
+    final normalizedRotation = rotation < 0 ? rotation + 4 : rotation;
+    if (!normalizedRotation.isOdd) {
+      return screenSize;
+    }
+
+    return DeviceScreenSize(width: screenSize.height, height: screenSize.width);
   }
 
   DeviceScreenSize _scaledVideoSize(
@@ -1608,6 +1911,8 @@ class DevicePreviewService {
       'exec-out',
       'screenrecord',
       '--output-format=h264',
+      '--time-limit',
+      '180',
       '--bit-rate',
       profile.bitRate,
       '--size',
@@ -1863,6 +2168,13 @@ class DevicePreviewService {
     }
 
     return '\n[server]\n$details';
+  }
+
+  String _scrcpyEncoderBackendSuffix(String? videoEncoder) {
+    if (videoEncoder == null || videoEncoder.isEmpty) {
+      return '';
+    }
+    return '/encoder:$videoEncoder';
   }
 
   bool _isAdbDeviceNotFoundError(Object error) {

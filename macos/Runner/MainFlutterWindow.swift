@@ -43,7 +43,9 @@ final class NativeMirrorPlugin {
   static let shared = NativeMirrorPlugin()
 
   private var callbacksChannel: FlutterMethodChannel?
+  private var textureRegistry: FlutterTextureRegistry?
   private var previewViews: [Int64: WeakNativeMirrorPlatformView] = [:]
+  private var previewTextures: [Int64: NativeMirrorTexture] = [:]
 
   func register(
     engine: FlutterEngine,
@@ -57,6 +59,7 @@ final class NativeMirrorPlugin {
       name: "phone_mirror/native_mirror_callbacks",
       binaryMessenger: registrar.messenger
     )
+    textureRegistry = registrar.textures
     channel.setMethodCallHandler { [weak self] call, result in
       self?.handle(call: call, result: result)
     }
@@ -71,17 +74,68 @@ final class NativeMirrorPlugin {
     case "getStats":
       guard
         let args = call.arguments as? [String: Any],
-        let id = args["textureId"] as? Int64 ?? args["viewId"] as? Int64
+        let id = positiveInt64(args["textureId"]) ?? positiveInt64(args["viewId"])
       else {
         result(FlutterError(code: "bad_args", message: "Missing view identifier", details: nil))
         return
       }
       if let previewView = previewViews[id]?.value {
         result(previewView.statsSnapshot())
+      } else if let previewTexture = previewTextures[id] {
+        result(previewTexture.statsSnapshot())
       } else {
         previewViews.removeValue(forKey: id)
+        previewTextures.removeValue(forKey: id)
         result(FlutterError(code: "not_found", message: "Preview not found", details: nil))
       }
+
+    case "startTexture":
+      guard
+        let args = call.arguments as? [String: Any],
+        let host = args["host"] as? String,
+        let port = args["port"] as? Int,
+        let registry = textureRegistry
+      else {
+        result(FlutterError(code: "bad_args", message: "Missing texture preview arguments", details: nil))
+        return
+      }
+
+      let backendName = args["backendName"] as? String ?? "scrcpy/texture"
+      let rawStream = args["rawStream"] as? Bool ?? false
+      let preferredVideoWidth = positiveInt(args["videoWidth"]) ?? 0
+      let preferredVideoHeight = positiveInt(args["videoHeight"]) ?? 0
+      let texture = NativeMirrorTexture(
+        registry: registry,
+        host: host,
+        port: UInt32(port),
+        backendName: "texture \(backendName)",
+        rawStream: rawStream,
+        expectDummyByte: rawStream,
+        preferredDisplayWidth: preferredVideoWidth,
+        preferredDisplayHeight: preferredVideoHeight,
+        onStreamConnected: { [weak self] in
+          self?.nativePreviewVideoConnected(host: host, port: port)
+        }
+      )
+      let textureId = registry.register(texture)
+      texture.textureId = textureId
+      previewTextures[textureId] = texture
+      texture.start()
+      result(textureId)
+
+    case "stopTexture":
+      guard
+        let args = call.arguments as? [String: Any],
+        let textureId = positiveInt64(args["textureId"])
+      else {
+        result(FlutterError(code: "bad_args", message: "Missing texture identifier", details: nil))
+        return
+      }
+      if let texture = previewTextures.removeValue(forKey: textureId) {
+        texture.stop()
+        textureRegistry?.unregisterTexture(textureId)
+      }
+      result(nil)
 
     default:
       result(FlutterMethodNotImplemented)
@@ -521,6 +575,20 @@ private func positiveInt(_ value: Any?) -> Int? {
     return nil
   }
   return intValue
+}
+
+private func positiveInt64(_ value: Any?) -> Int64? {
+  if let intValue = value as? Int64, intValue > 0 {
+    return intValue
+  }
+  if let intValue = value as? Int, intValue > 0 {
+    return Int64(intValue)
+  }
+  if let numberValue = value as? NSNumber {
+    let intValue = numberValue.int64Value
+    return intValue > 0 ? intValue : nil
+  }
+  return nil
 }
 
 private func previewInputSize(_ stats: [String: Any]) -> NativeMirrorPreviewInputSize {

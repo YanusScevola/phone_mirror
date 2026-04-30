@@ -180,9 +180,46 @@ class NativeMirrorController {
   }
 
   Future<NativeMirrorStats> getStats(int viewId) async {
+    return _getStats({'viewId': viewId});
+  }
+
+  Future<int> startTexture({
+    required String host,
+    required int port,
+    required String backendName,
+    required bool rawStream,
+    required int videoWidth,
+    required int videoHeight,
+  }) async {
+    final textureId = await _channel.invokeMethod<int>('startTexture', {
+      'host': host,
+      'port': port,
+      'backendName': backendName,
+      'rawStream': rawStream,
+      'videoWidth': videoWidth,
+      'videoHeight': videoHeight,
+    });
+    if (textureId == null) {
+      throw PlatformException(
+        code: 'texture_unavailable',
+        message: 'Native mirror texture could not be created',
+      );
+    }
+    return textureId;
+  }
+
+  Future<void> stopTexture(int textureId) async {
+    await _channel.invokeMethod<void>('stopTexture', {'textureId': textureId});
+  }
+
+  Future<NativeMirrorStats> getTextureStats(int textureId) async {
+    return _getStats({'textureId': textureId});
+  }
+
+  Future<NativeMirrorStats> _getStats(Map<String, Object?> arguments) async {
     final stats = await _channel.invokeMethod<Map<Object?, Object?>>(
       'getStats',
-      {'viewId': viewId},
+      arguments,
     );
     if (stats == null) {
       throw PlatformException(

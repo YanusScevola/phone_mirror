@@ -23,12 +23,12 @@ class PhoneMirrorScreen extends ConsumerWidget {
     final controller = ref.read(phoneMirrorProvider.notifier);
 
     return Scaffold(
-      backgroundColor: _UiColors.bg,
+      backgroundColor: _UiColors.canvas,
       body: SafeArea(
         child: Column(
           children: [
             Padding(
-              padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 6),
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
@@ -98,12 +98,13 @@ class _PreviewStage extends StatelessWidget {
     return ColoredBox(
       color: _UiColors.canvas,
       child: Padding(
-        padding: const EdgeInsets.all(22),
+        padding: const EdgeInsets.fromLTRB(22, 8, 22, 22),
         child: Center(
           child: _PreviewPhoneViewport(
             rotationTurns: state.rotationTurns,
             screenAspectRatio: screenAspectRatio,
             child: _PhonePreviewFrame(
+              rotationTurns: state.rotationTurns,
               screenAspectRatio: screenAspectRatio,
               child: _DevicePreviewBody(
                 state: state,
@@ -226,10 +227,12 @@ class _PreviewPhoneViewportState extends State<_PreviewPhoneViewport>
 
 class _PhonePreviewFrame extends StatelessWidget {
   const _PhonePreviewFrame({
+    required this.rotationTurns,
     required this.screenAspectRatio,
     required this.child,
   });
 
+  final double rotationTurns;
   final double? screenAspectRatio;
   final Widget child;
 
@@ -257,7 +260,10 @@ class _PhonePreviewFrame extends StatelessWidget {
           borderRadius: BorderRadius.circular(18),
           child: DecoratedBox(
             decoration: const BoxDecoration(color: Colors.black),
-            child: child,
+            child: _PreviewContentRotation(
+              rotationTurns: rotationTurns,
+              child: child,
+            ),
           ),
         ),
       ),
@@ -265,7 +271,65 @@ class _PhonePreviewFrame extends StatelessWidget {
   }
 }
 
-class _DevicePreviewBody extends StatelessWidget {
+class _PreviewContentRotation extends StatelessWidget {
+  const _PreviewContentRotation({
+    required this.rotationTurns,
+    required this.child,
+  });
+
+  final double rotationTurns;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final quarterTurns = _normalizedQuarterTurns(rotationTurns);
+    if (quarterTurns == 0) {
+      return child;
+    }
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final size = constraints.biggest;
+        if (!size.width.isFinite ||
+            !size.height.isFinite ||
+            size.width <= 0 ||
+            size.height <= 0) {
+          return child;
+        }
+
+        final swapsAxes = quarterTurns.isOdd;
+        final childSize = swapsAxes
+            ? Size(size.height, size.width)
+            : Size(size.width, size.height);
+
+        return ClipRect(
+          child: OverflowBox(
+            alignment: Alignment.center,
+            minWidth: childSize.width,
+            maxWidth: childSize.width,
+            minHeight: childSize.height,
+            maxHeight: childSize.height,
+            child: Transform.rotate(
+              angle: -quarterTurns * math.pi / 2,
+              child: SizedBox(
+                width: childSize.width,
+                height: childSize.height,
+                child: child,
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  int _normalizedQuarterTurns(double turns) {
+    final raw = (turns * 4).round();
+    return raw.remainder(4) < 0 ? raw.remainder(4) + 4 : raw.remainder(4);
+  }
+}
+
+class _DevicePreviewBody extends StatefulWidget {
   const _DevicePreviewBody({
     required this.state,
     required this.onPlaybackError,
@@ -275,7 +339,43 @@ class _DevicePreviewBody extends StatelessWidget {
   final ValueChanged<String> onPlaybackError;
 
   @override
+  State<_DevicePreviewBody> createState() => _DevicePreviewBodyState();
+}
+
+class _DevicePreviewBodyState extends State<_DevicePreviewBody> {
+  String? _activePreviewIdentity;
+  var _hasPresentedFrame = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _activePreviewIdentity = _startupPreviewIdentity(widget.state);
+  }
+
+  @override
+  void didUpdateWidget(covariant _DevicePreviewBody oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final nextIdentity = _startupPreviewIdentity(widget.state);
+    if (nextIdentity == _activePreviewIdentity) {
+      return;
+    }
+    _activePreviewIdentity = nextIdentity;
+    _hasPresentedFrame = false;
+  }
+
+  @override
   Widget build(BuildContext context) {
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        _buildPreviewContent(context),
+        _PreviewStartupOverlay(visible: _shouldShowStartupOverlay),
+      ],
+    );
+  }
+
+  Widget _buildPreviewContent(BuildContext context) {
+    final state = widget.state;
     if (state.selectedDevice == null && state.selectedDeviceId == null) {
       return _DevicePreviewPlaceholder(
         icon: state.isRefreshingDevices
@@ -294,6 +394,7 @@ class _DevicePreviewBody extends StatelessWidget {
     final nativePort = state.devicePreviewNativePort;
     final renderer = state.devicePreviewRenderer;
     if (state.devicePreviewMode == DevicePreviewMode.streaming) {
+      final previewIdentity = _activePreviewIdentity;
       if (renderer == DevicePreviewRendererKind.nativeDirect &&
           NativeMirrorController.isSupported &&
           nativeHost != null &&
@@ -308,7 +409,8 @@ class _DevicePreviewBody extends StatelessWidget {
             backendName: state.devicePreviewBackendName ?? 'scrcpy',
             videoWidth: state.devicePreviewVideoWidth,
             videoHeight: state.devicePreviewVideoHeight,
-            onPlaybackError: onPlaybackError,
+            onPlaybackError: widget.onPlaybackError,
+            onFirstFrame: () => _markPreviewFramePresented(previewIdentity),
           ),
         );
       }
@@ -319,7 +421,8 @@ class _DevicePreviewBody extends StatelessWidget {
           videoHeight: state.devicePreviewVideoHeight,
           child: _StreamingDevicePreview(
             url: streamUrl,
-            onPlaybackError: onPlaybackError,
+            onPlaybackError: widget.onPlaybackError,
+            onFirstFrame: () => _markPreviewFramePresented(previewIdentity),
           ),
         );
       }
@@ -349,12 +452,7 @@ class _DevicePreviewBody extends StatelessWidget {
     }
 
     if (state.devicePreviewMode == DevicePreviewMode.starting) {
-      return const _DevicePreviewPlaceholder(
-        icon: Icons.smartphone_outlined,
-        title: 'Starting preview',
-        subtitle: 'Opening low-latency video stream.',
-        showSpinner: true,
-      );
+      return const ColoredBox(color: Colors.black);
     }
 
     if (state.devicePreviewError != null) {
@@ -379,6 +477,61 @@ class _DevicePreviewBody extends StatelessWidget {
       title: 'No preview yet',
       subtitle: 'Waiting for device preview.',
     );
+  }
+
+  bool get _shouldShowStartupOverlay {
+    final state = widget.state;
+    if (state.devicePreviewMode == DevicePreviewMode.starting) {
+      return true;
+    }
+    if (state.devicePreviewMode != DevicePreviewMode.streaming) {
+      return false;
+    }
+    return _activePreviewIdentity != null && !_hasPresentedFrame;
+  }
+
+  String? _startupPreviewIdentity(PhoneMirrorState state) {
+    if (state.devicePreviewMode == DevicePreviewMode.starting) {
+      return 'starting:${state.selectedDeviceId ?? ''}';
+    }
+    if (state.devicePreviewMode != DevicePreviewMode.streaming) {
+      return null;
+    }
+
+    final nativeHost = state.devicePreviewNativeHost;
+    final nativePort = state.devicePreviewNativePort;
+    if (state.devicePreviewRenderer == DevicePreviewRendererKind.nativeDirect &&
+        NativeMirrorController.isSupported &&
+        nativeHost != null &&
+        nativePort != null) {
+      return [
+        'native',
+        nativeHost,
+        nativePort,
+        state.devicePreviewBackendName ?? '',
+        state.devicePreviewVideoWidth ?? 0,
+        state.devicePreviewVideoHeight ?? 0,
+      ].join(':');
+    }
+
+    final streamUrl = state.devicePreviewStreamUrl;
+    if (streamUrl != null) {
+      return 'stream:$streamUrl';
+    }
+
+    return null;
+  }
+
+  void _markPreviewFramePresented(String? previewIdentity) {
+    if (!mounted ||
+        previewIdentity == null ||
+        previewIdentity != _activePreviewIdentity ||
+        _hasPresentedFrame) {
+      return;
+    }
+    setState(() {
+      _hasPresentedFrame = true;
+    });
   }
 }
 
@@ -564,6 +717,7 @@ class _NativeDevicePreview extends ConsumerStatefulWidget {
     required this.videoWidth,
     required this.videoHeight,
     required this.onPlaybackError,
+    required this.onFirstFrame,
   });
 
   final String host;
@@ -572,6 +726,7 @@ class _NativeDevicePreview extends ConsumerStatefulWidget {
   final int? videoWidth;
   final int? videoHeight;
   final ValueChanged<String> onPlaybackError;
+  final VoidCallback onFirstFrame;
 
   @override
   ConsumerState<_NativeDevicePreview> createState() =>
@@ -582,8 +737,17 @@ class _NativeDevicePreviewState extends ConsumerState<_NativeDevicePreview> {
   final _controller = NativeMirrorController();
   final _adaptationPolicy = PreviewAdaptationPolicy();
   Timer? _statsTimer;
+  int? _textureId;
+  var _usePlatformViewFallback = false;
   var _startToken = 0;
   var _reportedError = false;
+  var _hasPresentedFrame = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _startTexturePreview();
+  }
 
   @override
   void didUpdateWidget(covariant _NativeDevicePreview oldWidget) {
@@ -595,36 +759,116 @@ class _NativeDevicePreviewState extends ConsumerState<_NativeDevicePreview> {
         oldWidget.videoHeight == widget.videoHeight) {
       return;
     }
-    _statsTimer?.cancel();
-    _adaptationPolicy.reset();
-    _reportedError = false;
-    _startToken++;
+    _restartTexturePreview();
   }
 
   @override
   void dispose() {
+    _startToken++;
     _statsTimer?.cancel();
+    final textureId = _textureId;
+    if (textureId != null) {
+      unawaited(_controller.stopTexture(textureId));
+    }
     super.dispose();
   }
 
-  void _handlePlatformViewCreated(int viewId) {
-    final token = ++_startToken;
-    _reportedError = false;
+  void _restartTexturePreview() {
+    _statsTimer?.cancel();
+    final textureId = _textureId;
+    _textureId = null;
+    if (textureId != null) {
+      unawaited(_controller.stopTexture(textureId));
+    }
     _adaptationPolicy.reset();
-    _startStatsPolling(viewId, token);
+    _reportedError = false;
+    _hasPresentedFrame = false;
+    _usePlatformViewFallback = false;
+    _startTexturePreview();
   }
 
-  void _startStatsPolling(int viewId, int token) {
+  void _startTexturePreview() {
+    final token = ++_startToken;
+    _reportedError = false;
+    _hasPresentedFrame = false;
+    _usePlatformViewFallback = false;
+    _adaptationPolicy.reset();
+    unawaited(_openTexturePreview(token));
+  }
+
+  Future<void> _openTexturePreview(int token) async {
+    try {
+      final textureId = await _controller.startTexture(
+        host: widget.host,
+        port: widget.port,
+        backendName: widget.backendName,
+        rawStream: true,
+        videoWidth: widget.videoWidth ?? 0,
+        videoHeight: widget.videoHeight ?? 0,
+      );
+      if (!mounted || token != _startToken) {
+        await _controller.stopTexture(textureId);
+        return;
+      }
+      setState(() {
+        _textureId = textureId;
+      });
+      _startStatsPolling(
+        id: textureId,
+        token: token,
+        source: _NativePreviewStatsSource.texture,
+      );
+    } catch (e) {
+      if (e is MissingPluginException) {
+        if (!mounted || token != _startToken) return;
+        setState(() {
+          _usePlatformViewFallback = true;
+        });
+        return;
+      }
+      if (!mounted || token != _startToken || _reportedError) return;
+      _reportedError = true;
+      widget.onPlaybackError('Native preview failed: $e');
+    }
+  }
+
+  void _handlePlatformViewCreated(int viewId) {
+    _startStatsPolling(
+      id: viewId,
+      token: _startToken,
+      source: _NativePreviewStatsSource.platformView,
+    );
+  }
+
+  void _startStatsPolling({
+    required int id,
+    required int token,
+    required _NativePreviewStatsSource source,
+  }) {
     _statsTimer?.cancel();
     Future<void> poll() async {
       try {
-        final stats = await _controller.getStats(viewId);
+        final stats = switch (source) {
+          _NativePreviewStatsSource.texture =>
+            await _controller.getTextureStats(id),
+          _NativePreviewStatsSource.platformView => await _controller.getStats(
+            id,
+          ),
+        };
         if (!mounted || token != _startToken) return;
         if (!_reportedError &&
             stats.lastError != null &&
             stats.lastError!.isNotEmpty) {
           _reportedError = true;
           widget.onPlaybackError('Native preview failed: ${stats.lastError!}');
+          return;
+        }
+        final hasPresentedFrame = stats.presentedFrames > 0;
+        if (!_hasPresentedFrame && hasPresentedFrame) {
+          _hasPresentedFrame = true;
+          widget.onFirstFrame();
+        }
+        if (!hasPresentedFrame) {
           return;
         }
         final decision = _adaptationPolicy.observe(
@@ -652,36 +896,48 @@ class _NativeDevicePreviewState extends ConsumerState<_NativeDevicePreview> {
 
   @override
   Widget build(BuildContext context) {
-    return AppKitView(
-      key: ValueKey(
-        '${widget.host}:${widget.port}:${widget.backendName}:${widget.videoWidth}x${widget.videoHeight}',
-      ),
-      viewType: NativeMirrorController.platformViewType,
-      hitTestBehavior: PlatformViewHitTestBehavior.transparent,
-      layoutDirection: TextDirection.ltr,
-      creationParams: <String, dynamic>{
-        'host': widget.host,
-        'port': widget.port,
-        'backendName': widget.backendName,
-        'rawStream': true,
-        'videoWidth': widget.videoWidth ?? 0,
-        'videoHeight': widget.videoHeight ?? 0,
-        'capturePointers': false,
-      },
-      creationParamsCodec: const StandardMessageCodec(),
-      onPlatformViewCreated: _handlePlatformViewCreated,
-    );
+    if (_usePlatformViewFallback) {
+      return AppKitView(
+        key: ValueKey(
+          '${widget.host}:${widget.port}:${widget.backendName}:${widget.videoWidth}x${widget.videoHeight}:fallback',
+        ),
+        viewType: NativeMirrorController.platformViewType,
+        hitTestBehavior: PlatformViewHitTestBehavior.transparent,
+        layoutDirection: TextDirection.ltr,
+        creationParams: <String, dynamic>{
+          'host': widget.host,
+          'port': widget.port,
+          'backendName': widget.backendName,
+          'rawStream': true,
+          'videoWidth': widget.videoWidth ?? 0,
+          'videoHeight': widget.videoHeight ?? 0,
+          'capturePointers': false,
+        },
+        creationParamsCodec: const StandardMessageCodec(),
+        onPlatformViewCreated: _handlePlatformViewCreated,
+      );
+    }
+
+    final textureId = _textureId;
+    if (textureId == null) {
+      return const ColoredBox(color: Colors.black);
+    }
+    return Texture(textureId: textureId);
   }
 }
+
+enum _NativePreviewStatsSource { texture, platformView }
 
 class _StreamingDevicePreview extends StatefulWidget {
   const _StreamingDevicePreview({
     required this.url,
     required this.onPlaybackError,
+    required this.onFirstFrame,
   });
 
   final String url;
   final ValueChanged<String> onPlaybackError;
+  final VoidCallback onFirstFrame;
 
   @override
   State<_StreamingDevicePreview> createState() =>
@@ -692,7 +948,9 @@ class _StreamingDevicePreviewState extends State<_StreamingDevicePreview> {
   late final Player _player;
   late final VideoController _controller;
   StreamSubscription<String>? _errorSub;
+  StreamSubscription<int?>? _widthSub;
   var _reportedError = false;
+  var _hasVideoFrame = false;
   var _openToken = 0;
 
   @override
@@ -703,6 +961,13 @@ class _StreamingDevicePreviewState extends State<_StreamingDevicePreview> {
     );
     _controller = VideoController(_player);
     _errorSub = _player.stream.error.listen(_handlePlaybackError);
+    _widthSub = _player.stream.width.listen((width) {
+      if (!mounted) return;
+      if (!_hasVideoFrame && width != null && width > 0) {
+        _hasVideoFrame = true;
+        widget.onFirstFrame();
+      }
+    });
     _open();
   }
 
@@ -711,12 +976,14 @@ class _StreamingDevicePreviewState extends State<_StreamingDevicePreview> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.url == widget.url) return;
     _reportedError = false;
+    _hasVideoFrame = false;
     _open();
   }
 
   @override
   void dispose() {
     unawaited(_errorSub?.cancel());
+    unawaited(_widthSub?.cancel());
     unawaited(_player.dispose());
     super.dispose();
   }
@@ -806,6 +1073,32 @@ class _StreamingDevicePreviewState extends State<_StreamingDevicePreview> {
   }
 }
 
+class _PreviewStartupOverlay extends StatelessWidget {
+  const _PreviewStartupOverlay({required this.visible});
+
+  final bool visible;
+
+  @override
+  Widget build(BuildContext context) {
+    return IgnorePointer(
+      child: AnimatedOpacity(
+        opacity: visible ? 1 : 0,
+        duration: const Duration(milliseconds: 120),
+        curve: Curves.easeOut,
+        child: const ColoredBox(
+          color: Colors.black,
+          child: _DevicePreviewPlaceholder(
+            icon: Icons.smartphone_outlined,
+            title: 'Starting preview',
+            subtitle: 'Opening low-latency video stream.',
+            showSpinner: true,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _DevicePreviewPlaceholder extends StatelessWidget {
   const _DevicePreviewPlaceholder({
     required this.icon,
@@ -890,7 +1183,6 @@ abstract final class _PreviewMetrics {
 }
 
 abstract final class _UiColors {
-  static const bg = Color(0xFF101214);
   static const canvas = Color(0xFF0B0D0F);
   static const surface = Color(0xFF1D2327);
   static const lineStrong = Color(0xFF3A464D);
