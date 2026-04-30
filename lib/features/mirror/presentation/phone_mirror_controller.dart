@@ -521,21 +521,28 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
       state.rotationTurns + deltaTurns,
     );
     final device = state.selectedDevice;
+    final shouldRestartPreview = _shouldRestartPreviewAfterAxisChange(
+      swapsAxes: state.swapsPreviewAxesForDisplayRotation(targetRotation),
+      device: device,
+    );
 
     _applyPreviewDisplayRotation(targetRotation, device: device);
+    final sessionId = shouldRestartPreview && device != null
+        ? _beginAxisChangingPreviewRestart(device)
+        : _previewSessionId;
 
     if (device == null || !device.isAvailable) {
       return;
     }
 
-    final sessionId = _previewSessionId;
     final syncGeneration = ++_rotationSyncGeneration;
     unawaited(
-      _syncDeviceRotationWithoutPreviewRestart(
+      _syncDeviceRotationAndRefreshPreview(
         sessionId,
         device,
         targetRotation,
         syncGeneration,
+        restartPreviewAfterRotation: shouldRestartPreview,
       ),
     );
   }
@@ -1210,12 +1217,13 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
     );
   }
 
-  Future<void> _syncDeviceRotationWithoutPreviewRestart(
+  Future<void> _syncDeviceRotationAndRefreshPreview(
     int sessionId,
     ConnectedDevice device,
     int targetRotation,
-    int syncGeneration,
-  ) async {
+    int syncGeneration, {
+    required bool restartPreviewAfterRotation,
+  }) async {
     int? rotationRequestGeneration;
     var releaseRotationRequest = false;
     _isRotationRequestInFlight = true;
@@ -1230,6 +1238,9 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
         return;
       }
       if (rotationRequestGeneration == null) {
+        if (restartPreviewAfterRotation) {
+          await _restartAxisChangingPreview(sessionId, device);
+        }
         return;
       }
 
@@ -1245,6 +1256,9 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
 
       if (observedRotation != null) {
         _applyPreviewDisplayRotation(observedRotation, device: device);
+      }
+      if (restartPreviewAfterRotation) {
+        await _restartAxisChangingPreview(sessionId, device);
       }
       releaseRotationRequest = true;
     } catch (e, st) {
@@ -1357,23 +1371,30 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
   Future<void> _syncPreviewToObservedDisplayRotation(
     ConnectedDevice device,
     int rotation,
-  ) {
+  ) async {
     final selectedDevice = state.selectedDevice;
     if (selectedDevice == null ||
         !selectedDevice.isAvailable ||
         selectedDevice.id != device.id ||
         selectedDevice.transportId != device.transportId ||
         !_shouldPollDisplayRotation) {
-      return Future<void>.value();
+      return;
     }
 
     if (DevicePreviewDisplayRotation.fromTurns(state.rotationTurns) ==
         rotation) {
-      return Future<void>.value();
+      return;
     }
 
+    final shouldRestartPreview = _shouldRestartPreviewAfterAxisChange(
+      swapsAxes: state.swapsPreviewAxesForDisplayRotation(rotation),
+      device: selectedDevice,
+    );
     _applyPreviewDisplayRotation(rotation, device: device);
-    return Future<void>.value();
+    if (shouldRestartPreview) {
+      final sessionId = _beginAxisChangingPreviewRestart(selectedDevice);
+      await _restartAxisChangingPreview(sessionId, selectedDevice);
+    }
   }
 
   void _applyPreviewDisplayRotation(int rotation, {ConnectedDevice? device}) {
@@ -1383,6 +1404,61 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
     if (swapsAxes && device != null) {
       _swapCachedPreviewAdbInputScreenSize(device);
     }
+  }
+
+  bool _shouldRestartPreviewAfterAxisChange({
+    required bool swapsAxes,
+    required ConnectedDevice? device,
+  }) {
+    if (!swapsAxes || device == null || !device.isAvailable) {
+      return false;
+    }
+    return switch (state.devicePreviewMode) {
+      DevicePreviewMode.starting ||
+      DevicePreviewMode.streaming ||
+      DevicePreviewMode.fallbackScreenshot => true,
+      DevicePreviewMode.idle || DevicePreviewMode.unavailable => false,
+    };
+  }
+
+  int _beginAxisChangingPreviewRestart(ConnectedDevice device) {
+    _previewSessionId++;
+    _previewDeviceId = device.id;
+    _previewDeviceTransportId = device.transportId;
+    _cancelPreviewRetry();
+    unawaited(_stopPreviewStream());
+    state = state.copyWith(
+      devicePreviewMode: DevicePreviewMode.starting,
+      devicePreviewStreamUrl: null,
+      devicePreviewNativeHost: null,
+      devicePreviewNativePort: null,
+      devicePreviewBackendName: null,
+      selectedDevicePreviewBytes: null,
+      isRefreshingDevicePreview: true,
+      devicePreviewError: null,
+      devicePreviewUpdatedAt: null,
+      devicePreviewRetryAttempt: 0,
+    );
+    return _previewSessionId;
+  }
+
+  Future<void> _restartAxisChangingPreview(
+    int sessionId,
+    ConnectedDevice device,
+  ) async {
+    if (_isPreviewSessionStale(sessionId, device.id)) {
+      return;
+    }
+    if (state.devicePreviewRenderer ==
+        DevicePreviewRendererKind.screenshotFallback) {
+      await _startScreenshotPreviewFallback(sessionId, device);
+      return;
+    }
+    await _restartStreamingPreviewForRotation(
+      sessionId,
+      device,
+      state.rotationTurns,
+    );
   }
 
   bool _isRotationSyncStale(

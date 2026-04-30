@@ -42,6 +42,16 @@ void main() {
       expect(rotated.devicePreviewVideoWidth, 720);
       expect(rotated.devicePreviewVideoHeight, 1280);
     });
+
+    test('axis swap detection only changes across portrait and landscape', () {
+      const portrait = PhoneMirrorState(rotationTurns: 0);
+      const landscape = PhoneMirrorState(rotationTurns: 0.25);
+
+      expect(portrait.swapsPreviewAxesForDisplayRotation(1), isTrue);
+      expect(portrait.swapsPreviewAxesForDisplayRotation(2), isFalse);
+      expect(landscape.swapsPreviewAxesForDisplayRotation(0), isTrue);
+      expect(landscape.swapsPreviewAxesForDisplayRotation(3), isFalse);
+    });
   });
 
   group('PhoneMirrorState startup bridge frame', () {
