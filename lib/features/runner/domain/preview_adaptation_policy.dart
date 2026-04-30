@@ -6,14 +6,17 @@ class PreviewAdaptationPolicy {
     this.minDisplayFps = 45,
     this.requiredLowFpsSamples = 2,
     this.cooldown = const Duration(seconds: 8),
+    this.warmup = const Duration(seconds: 4),
   });
 
   final double minPacketFps;
   final double minDisplayFps;
   final int requiredLowFpsSamples;
   final Duration cooldown;
+  final Duration warmup;
 
   int _lowFpsStreak = 0;
+  DateTime? _firstObservedAt;
   DateTime? _lastProfileChangeAt;
 
   PreviewAdaptationDecision observe({
@@ -21,6 +24,13 @@ class PreviewAdaptationPolicy {
     required double displayFps,
     required DateTime now,
   }) {
+    final firstObservedAt = _firstObservedAt ?? now;
+    _firstObservedAt = firstObservedAt;
+    if (now.difference(firstObservedAt) < warmup) {
+      _lowFpsStreak = 0;
+      return PreviewAdaptationDecision.none;
+    }
+
     final isLowFps = packetFps < minPacketFps || displayFps < minDisplayFps;
     if (isLowFps) {
       _lowFpsStreak += 1;
@@ -45,6 +55,7 @@ class PreviewAdaptationPolicy {
 
   void reset() {
     _lowFpsStreak = 0;
+    _firstObservedAt = null;
     _lastProfileChangeAt = null;
   }
 }

@@ -393,13 +393,15 @@ class _DevicePreviewBodyState extends State<_DevicePreviewBody> {
     final nativeHost = state.devicePreviewNativeHost;
     final nativePort = state.devicePreviewNativePort;
     final renderer = state.devicePreviewRenderer;
+    final screenshot = state.selectedDevicePreviewBytes;
     if (state.devicePreviewMode == DevicePreviewMode.streaming) {
       final previewIdentity = _activePreviewIdentity;
+      Widget? livePreview;
       if (renderer == DevicePreviewRendererKind.nativeDirect &&
           NativeMirrorController.isSupported &&
           nativeHost != null &&
           nativePort != null) {
-        return _PreviewPointerSurface(
+        livePreview = _PreviewPointerSurface(
           aspectRatio: state.devicePreviewAspectRatio,
           videoWidth: state.devicePreviewVideoWidth,
           videoHeight: state.devicePreviewVideoHeight,
@@ -413,9 +415,8 @@ class _DevicePreviewBodyState extends State<_DevicePreviewBody> {
             onFirstFrame: () => _markPreviewFramePresented(previewIdentity),
           ),
         );
-      }
-      if (streamUrl != null) {
-        return _PreviewPointerSurface(
+      } else if (streamUrl != null) {
+        livePreview = _PreviewPointerSurface(
           aspectRatio: state.devicePreviewAspectRatio,
           videoWidth: state.devicePreviewVideoWidth,
           videoHeight: state.devicePreviewVideoHeight,
@@ -426,29 +427,23 @@ class _DevicePreviewBodyState extends State<_DevicePreviewBody> {
           ),
         );
       }
+
+      if (livePreview != null) {
+        if (screenshot != null && !_hasPresentedFrame) {
+          return Stack(
+            fit: StackFit.expand,
+            children: [
+              _buildScreenshotPreview(context, screenshot),
+              IgnorePointer(child: Opacity(opacity: 0, child: livePreview)),
+            ],
+          );
+        }
+        return livePreview;
+      }
     }
 
-    final screenshot = state.selectedDevicePreviewBytes;
     if (screenshot != null) {
-      return _PreviewPointerSurface(
-        aspectRatio: state.devicePreviewAspectRatio,
-        videoWidth: state.devicePreviewVideoWidth,
-        videoHeight: state.devicePreviewVideoHeight,
-        child: LayoutBuilder(
-          builder: (context, constraints) {
-            final cacheWidth =
-                (constraints.maxWidth * MediaQuery.of(context).devicePixelRatio)
-                    .round();
-            return Image.memory(
-              screenshot,
-              gaplessPlayback: true,
-              fit: BoxFit.contain,
-              cacheWidth: cacheWidth > 0 ? cacheWidth : null,
-              filterQuality: FilterQuality.low,
-            );
-          },
-        ),
-      );
+      return _buildScreenshotPreview(context, screenshot);
     }
 
     if (state.devicePreviewMode == DevicePreviewMode.starting) {
@@ -481,6 +476,9 @@ class _DevicePreviewBodyState extends State<_DevicePreviewBody> {
 
   bool get _shouldShowStartupOverlay {
     final state = widget.state;
+    if (state.hasStartupBridgeFrame) {
+      return false;
+    }
     if (state.devicePreviewMode == DevicePreviewMode.starting) {
       return true;
     }
@@ -509,8 +507,6 @@ class _DevicePreviewBodyState extends State<_DevicePreviewBody> {
         nativeHost,
         nativePort,
         state.devicePreviewBackendName ?? '',
-        state.devicePreviewVideoWidth ?? 0,
-        state.devicePreviewVideoHeight ?? 0,
       ].join(':');
     }
 
@@ -520,6 +516,28 @@ class _DevicePreviewBodyState extends State<_DevicePreviewBody> {
     }
 
     return null;
+  }
+
+  Widget _buildScreenshotPreview(BuildContext context, Uint8List screenshot) {
+    return _PreviewPointerSurface(
+      aspectRatio: widget.state.devicePreviewAspectRatio,
+      videoWidth: widget.state.devicePreviewVideoWidth,
+      videoHeight: widget.state.devicePreviewVideoHeight,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final cacheWidth =
+              (constraints.maxWidth * MediaQuery.of(context).devicePixelRatio)
+                  .round();
+          return Image.memory(
+            screenshot,
+            gaplessPlayback: true,
+            fit: BoxFit.contain,
+            cacheWidth: cacheWidth > 0 ? cacheWidth : null,
+            filterQuality: FilterQuality.low,
+          );
+        },
+      ),
+    );
   }
 
   void _markPreviewFramePresented(String? previewIdentity) {
@@ -754,9 +772,7 @@ class _NativeDevicePreviewState extends ConsumerState<_NativeDevicePreview> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.host == widget.host &&
         oldWidget.port == widget.port &&
-        oldWidget.backendName == widget.backendName &&
-        oldWidget.videoWidth == widget.videoWidth &&
-        oldWidget.videoHeight == widget.videoHeight) {
+        oldWidget.backendName == widget.backendName) {
       return;
     }
     _restartTexturePreview();
@@ -899,7 +915,7 @@ class _NativeDevicePreviewState extends ConsumerState<_NativeDevicePreview> {
     if (_usePlatformViewFallback) {
       return AppKitView(
         key: ValueKey(
-          '${widget.host}:${widget.port}:${widget.backendName}:${widget.videoWidth}x${widget.videoHeight}:fallback',
+          '${widget.host}:${widget.port}:${widget.backendName}:fallback',
         ),
         viewType: NativeMirrorController.platformViewType,
         hitTestBehavior: PlatformViewHitTestBehavior.transparent,

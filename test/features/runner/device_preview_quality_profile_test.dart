@@ -248,18 +248,29 @@ mGlobalConfiguration={1.0 winConfig={ mDisplayRotation=ROTATION_2 mRotation=ROTA
     });
   });
 
+  group('DevicePowerCommands', () {
+    test('builds safe wake-up command', () {
+      expect(DevicePowerCommands.wakeUp(), [
+        'shell',
+        'input',
+        'keyevent',
+        'KEYCODE_WAKEUP',
+      ]);
+    });
+  });
+
   group('ScrcpyEncoderRecoveryPlan', () {
-    test('lowers profile before changing encoder', () {
+    test('switches to software encoder before lowering profile', () {
       const plan = ScrcpyEncoderRecoveryPlan();
 
       final action = plan.next(
-        currentProfile: DevicePreviewQualityProfile.quality,
+        currentProfile: DevicePreviewQualityProfile.fast,
         softwareEncoderPreferred: false,
       );
 
-      expect(action.kind, ScrcpyEncoderRecoveryKind.lowerProfile);
-      expect(action.profile, DevicePreviewQualityProfile.balanced);
-      expect(action.videoEncoder, isNull);
+      expect(action.kind, ScrcpyEncoderRecoveryKind.softwareEncoder);
+      expect(action.profile, DevicePreviewQualityProfile.fast);
+      expect(action.videoEncoder, ScrcpyEncoderRecoveryPlan.softwareAvcEncoder);
     });
 
     test('keeps software encoder while lowering profile', () {
@@ -275,18 +286,24 @@ mGlobalConfiguration={1.0 winConfig={ mDisplayRotation=ROTATION_2 mRotation=ROTA
       expect(action.videoEncoder, ScrcpyEncoderRecoveryPlan.softwareAvcEncoder);
     });
 
-    test('switches to software encoder after reaching lowest profile', () {
-      const plan = ScrcpyEncoderRecoveryPlan();
+    test(
+      'uses software encoder at lowest profile when not already preferred',
+      () {
+        const plan = ScrcpyEncoderRecoveryPlan();
 
-      final action = plan.next(
-        currentProfile: DevicePreviewQualityProfile.ultraFast,
-        softwareEncoderPreferred: false,
-      );
+        final action = plan.next(
+          currentProfile: DevicePreviewQualityProfile.ultraFast,
+          softwareEncoderPreferred: false,
+        );
 
-      expect(action.kind, ScrcpyEncoderRecoveryKind.softwareEncoder);
-      expect(action.profile, DevicePreviewQualityProfile.ultraFast);
-      expect(action.videoEncoder, ScrcpyEncoderRecoveryPlan.softwareAvcEncoder);
-    });
+        expect(action.kind, ScrcpyEncoderRecoveryKind.softwareEncoder);
+        expect(action.profile, DevicePreviewQualityProfile.ultraFast);
+        expect(
+          action.videoEncoder,
+          ScrcpyEncoderRecoveryPlan.softwareAvcEncoder,
+        );
+      },
+    );
 
     test('falls back to screenrecord after software encoder also fails', () {
       const plan = ScrcpyEncoderRecoveryPlan();

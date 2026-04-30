@@ -366,6 +366,12 @@ abstract final class ScrcpyControlMessage {
   }
 }
 
+abstract final class DevicePowerCommands {
+  static List<String> wakeUp() {
+    return const ['shell', 'input', 'keyevent', 'KEYCODE_WAKEUP'];
+  }
+}
+
 extension DevicePreviewQualityProfileX on DevicePreviewQualityProfile {
   int get maxSize => switch (this) {
     DevicePreviewQualityProfile.ultraFast => 360,
@@ -430,19 +436,19 @@ class ScrcpyEncoderRecoveryPlan {
     required DevicePreviewQualityProfile currentProfile,
     required bool softwareEncoderPreferred,
   }) {
+    if (!softwareEncoderPreferred) {
+      return ScrcpyEncoderRecoveryAction(
+        kind: ScrcpyEncoderRecoveryKind.softwareEncoder,
+        profile: currentProfile,
+        videoEncoder: softwareAvcEncoder,
+      );
+    }
+
     final fasterProfile = currentProfile.fasterProfile;
     if (fasterProfile != null) {
       return ScrcpyEncoderRecoveryAction(
         kind: ScrcpyEncoderRecoveryKind.lowerProfile,
         profile: fasterProfile,
-        videoEncoder: softwareEncoderPreferred ? softwareAvcEncoder : null,
-      );
-    }
-
-    if (!softwareEncoderPreferred) {
-      return ScrcpyEncoderRecoveryAction(
-        kind: ScrcpyEncoderRecoveryKind.softwareEncoder,
-        profile: currentProfile,
         videoEncoder: softwareAvcEncoder,
       );
     }
@@ -1005,13 +1011,6 @@ class DevicePreviewService {
         allowFailure: true,
       );
 
-      await _runAdb(
-        deviceId,
-        ['shell', 'rm', '-f', _scrcpyDevicePath],
-        transportId: transportId,
-        allowFailure: true,
-      );
-
       await errors.close();
     }
 
@@ -1024,6 +1023,7 @@ class DevicePreviewService {
 
       await _runAdb(deviceId, [
         'push',
+        '--sync',
         localJarPath,
         _scrcpyDevicePath,
       ], transportId: transportId);
@@ -1284,6 +1284,7 @@ class DevicePreviewService {
 
       await _runAdb(deviceId, [
         'push',
+        '--sync',
         localJarPath,
         _scrcpyDevicePath,
       ], transportId: transportId);
@@ -1929,6 +1930,16 @@ class DevicePreviewService {
     );
   }
 
+  Future<void> wakeDevice(String deviceId, {int? transportId}) async {
+    await _runAdb(
+      deviceId,
+      DevicePowerCommands.wakeUp(),
+      transportId: transportId,
+      allowFailure: true,
+      timeout: const Duration(milliseconds: 1200),
+    );
+  }
+
   Future<DeviceUserRotationSetting> readUserRotation(
     String deviceId, {
     int? transportId,
@@ -2462,6 +2473,7 @@ class DevicePreviewService {
     List<String> args, {
     int? transportId,
     bool allowFailure = false,
+    Duration timeout = const Duration(seconds: 10),
   }) async {
     final adbPath = _adbPath;
 
@@ -2478,7 +2490,7 @@ class DevicePreviewService {
         .join();
 
     final exitCode = await process.exitCode.timeout(
-      const Duration(seconds: 10),
+      timeout,
       onTimeout: () {
         process.kill(ProcessSignal.sigkill);
         return -1;
