@@ -74,6 +74,30 @@ void main() {
       },
     );
 
+    test('manual rotation lock disables observed rotation sync', () {
+      const automatic = PhoneMirrorState();
+      const manual = PhoneMirrorState(manualRotationLockActive: true);
+
+      expect(automatic.manualRotationLockActive, isFalse);
+      expect(automatic.shouldSyncPreviewRotationFromDevice, isTrue);
+      expect(manual.shouldSyncPreviewRotationFromDevice, isFalse);
+    });
+
+    test('display rotation preserves manual lock state', () {
+      const state = PhoneMirrorState(manualRotationLockActive: true);
+
+      final rotated = state.copyWithDisplayRotation(1);
+
+      expect(rotated.rotationTurns, 0.25);
+      expect(rotated.manualRotationLockActive, isTrue);
+      expect(
+        rotated
+            .copyWith(manualRotationLockActive: false)
+            .manualRotationLockActive,
+        isFalse,
+      );
+    });
+
     test('active selected preview device preserves rotation override', () {
       const selectedDevice = ConnectedDevice(
         id: 'device-1',

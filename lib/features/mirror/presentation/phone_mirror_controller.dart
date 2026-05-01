@@ -64,6 +64,7 @@ class PhoneMirrorState {
     this.devicePreviewUpdatedAt,
     this.devicePreviewRetryAttempt = 0,
     this.rotationTurns = 0,
+    this.manualRotationLockActive = false,
   });
 
   final List<ConnectedDevice> devices;
@@ -85,6 +86,7 @@ class PhoneMirrorState {
   final DateTime? devicePreviewUpdatedAt;
   final int devicePreviewRetryAttempt;
   final double rotationTurns;
+  final bool manualRotationLockActive;
 
   ConnectedDevice? get selectedDevice {
     final id = selectedDeviceId;
@@ -109,6 +111,8 @@ class PhoneMirrorState {
       DevicePreviewMode.idle || DevicePreviewMode.unavailable => false,
     };
   }
+
+  bool get shouldSyncPreviewRotationFromDevice => !manualRotationLockActive;
 
   bool shouldPreservePreviewRotationOverride(
     String deviceId, {
@@ -175,6 +179,7 @@ class PhoneMirrorState {
     Object? devicePreviewUpdatedAt = _unset,
     int? devicePreviewRetryAttempt,
     double? rotationTurns,
+    bool? manualRotationLockActive,
   }) {
     return PhoneMirrorState(
       devices: devices ?? this.devices,
@@ -224,6 +229,8 @@ class PhoneMirrorState {
       devicePreviewRetryAttempt:
           devicePreviewRetryAttempt ?? this.devicePreviewRetryAttempt,
       rotationTurns: rotationTurns ?? this.rotationTurns,
+      manualRotationLockActive:
+          manualRotationLockActive ?? this.manualRotationLockActive,
     );
   }
 }
@@ -425,6 +432,11 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
         devices,
         selectedDeviceId,
       );
+      final selectedDeviceAvailable = _isDeviceAvailable(
+        devices,
+        selectedDeviceId,
+        selectedDeviceTransportId,
+      );
       final selectedDeviceChanged =
           selectedDeviceId != previousSelectedDeviceId ||
           selectedDeviceTransportId != previousSelectedDeviceTransportId;
@@ -484,6 +496,10 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
         devicePreviewRetryAttempt: !selectedDeviceChanged
             ? state.devicePreviewRetryAttempt
             : 0,
+        manualRotationLockActive:
+            !selectedDeviceChanged &&
+            selectedDeviceAvailable &&
+            state.manualRotationLockActive,
       );
       if (selectedDeviceChanged && previousSelectedDeviceId != null) {
         unawaited(
@@ -523,6 +539,7 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
             : 'Device not found or disconnected',
         devicePreviewUpdatedAt: null,
         devicePreviewRetryAttempt: 0,
+        manualRotationLockActive: false,
       );
       if (syncPreview) {
         _syncPreviewPolling();
@@ -549,6 +566,7 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
         selectedDevicePreviewBytes: null,
         isRefreshingDevicePreview: false,
         devicePreviewError: 'Device not found or disconnected',
+        manualRotationLockActive: false,
       );
       return;
     }
@@ -573,6 +591,9 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
       state.rotationTurns + deltaTurns,
     );
     final device = state.selectedDevice;
+    if (device != null && device.isAvailable) {
+      _setManualRotationLockActive(true);
+    }
     final shouldRestartPreview = _shouldRestartPreviewAfterAxisChange(
       swapsAxes: state.swapsPreviewAxesForDisplayRotation(targetRotation),
       device: device,
@@ -656,6 +677,7 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
         devicePreviewError: null,
         devicePreviewUpdatedAt: null,
         devicePreviewRetryAttempt: 0,
+        manualRotationLockActive: false,
       );
       return;
     }
@@ -855,6 +877,24 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
     return null;
   }
 
+  bool _isDeviceAvailable(
+    List<ConnectedDevice> devices,
+    String? deviceId,
+    int? transportId,
+  ) {
+    if (deviceId == null) return false;
+    for (final device in devices) {
+      if (device.id != deviceId || !device.isAvailable) {
+        continue;
+      }
+      if (device.transportId == null || transportId == null) {
+        return true;
+      }
+      return device.transportId == transportId;
+    }
+    return false;
+  }
+
   void _syncPreviewPolling() {
     final selectedDevice = state.selectedDevice;
     if (selectedDevice == null || !selectedDevice.isAvailable) {
@@ -874,6 +914,7 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
     _previewSessionId++;
     _previewDeviceId = null;
     _previewDeviceTransportId = null;
+    _setManualRotationLockActive(false);
     unawaited(_releaseActiveRotationOverride());
     unawaited(_stopPreviewStream());
   }
@@ -905,7 +946,7 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
       sessionId,
       device,
       fallbackTurns: turns,
-      syncToObservedDisplayRotation: true,
+      syncToObservedDisplayRotation: state.shouldSyncPreviewRotationFromDevice,
     );
     if (_isPreviewSessionStale(sessionId, device.id)) return;
     unawaited(_captureStartupPreviewFrame(sessionId, device));
@@ -1232,6 +1273,7 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
       isRefreshingDevicePreview: false,
       devicePreviewError: message,
       devicePreviewRetryAttempt: nextRetryAttempt,
+      manualRotationLockActive: false,
     );
     _schedulePreviewRetry(expectedDeviceId, nextRetryAttempt);
   }
@@ -1293,7 +1335,8 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
     var rotation =
         targetRotation ?? DevicePreviewDisplayRotation.fromTurns(fallbackTurns);
 
-    if (syncToObservedDisplayRotation) {
+    if (syncToObservedDisplayRotation &&
+        state.shouldSyncPreviewRotationFromDevice) {
       try {
         final observedRotation = await DevicePreviewService(
           _paths,
@@ -1338,6 +1381,7 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
         return;
       }
       if (rotationRequestGeneration == null) {
+        _setManualRotationLockActive(false);
         if (restartPreviewAfterRotation) {
           await _restartAxisChangingPreview(sessionId, device);
         }
@@ -1429,6 +1473,7 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
           _rotationOverrideDeviceId = null;
           _rotationOverrideTransportId = null;
           _rotationOverrideTargetRotation = null;
+          _setManualRotationLockActive(false);
           _stopRotationLeaseRenewal();
           await _stopRotationReleaseGuard();
         }
@@ -1478,6 +1523,7 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
         !_shouldPollDisplayRotation ||
         (_isRotationRequestInFlight &&
             _rotationOverrideDeviceId == device.id) ||
+        state.manualRotationLockActive ||
         _hasActiveForcedPreviewRotation(device)) {
       return;
     }
@@ -1507,7 +1553,8 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
         !selectedDevice.isAvailable ||
         selectedDevice.id != device.id ||
         selectedDevice.transportId != device.transportId ||
-        !_shouldPollDisplayRotation) {
+        !_shouldPollDisplayRotation ||
+        state.manualRotationLockActive) {
       return;
     }
 
@@ -1546,6 +1593,13 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
     if (swapsAxes && device != null) {
       _swapCachedPreviewAdbInputScreenSize(device);
     }
+  }
+
+  void _setManualRotationLockActive(bool active) {
+    if (_isDisposed || state.manualRotationLockActive == active) {
+      return;
+    }
+    state = state.copyWith(manualRotationLockActive: active);
   }
 
   bool _shouldRestartPreviewAfterAxisChange({
@@ -1698,6 +1752,7 @@ class PhoneMirrorController extends StateNotifier<PhoneMirrorState> {
           _rotationOverrideDeviceId = null;
           _rotationOverrideTransportId = null;
           _rotationOverrideTargetRotation = null;
+          _setManualRotationLockActive(false);
           _stopRotationLeaseRenewal();
           await _stopRotationReleaseGuard();
         }
