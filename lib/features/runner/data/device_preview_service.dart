@@ -106,6 +106,50 @@ abstract final class DeviceDisplayRotation {
 abstract final class DeviceRotationWindowManagerCommands {
   static const rotationReleaseLeaseTokenPath =
       '/data/local/tmp/phone_mirror_rotation_lease_token';
+  static const rotationReleaseLeaseDeadlinePath =
+      '/data/local/tmp/phone_mirror_rotation_lease_deadline';
+  static const rotationReleaseLeaseWatchdogPidPath =
+      '/data/local/tmp/phone_mirror_rotation_lease_watchdog_pid';
+  static const rotationReleaseAccelerometerRotationPath =
+      '/data/local/tmp/phone_mirror_rotation_accelerometer_rotation';
+  static const rotationReleaseSystemUserRotationPath =
+      '/data/local/tmp/phone_mirror_rotation_system_user_rotation';
+
+  static List<String> readAccelerometerRotation() {
+    return const [
+      'shell',
+      'settings',
+      'get',
+      'system',
+      'accelerometer_rotation',
+    ];
+  }
+
+  static List<String> setAccelerometerRotation(bool enabled) {
+    return [
+      'shell',
+      'settings',
+      'put',
+      'system',
+      'accelerometer_rotation',
+      enabled ? '1' : '0',
+    ];
+  }
+
+  static List<String> readSystemUserRotation() {
+    return const ['shell', 'settings', 'get', 'system', 'user_rotation'];
+  }
+
+  static List<String> setSystemUserRotation(int rotation) {
+    return [
+      'shell',
+      'settings',
+      'put',
+      'system',
+      'user_rotation',
+      '${_normalizeRotation(rotation)}',
+    ];
+  }
 
   static List<String> readUserRotation() {
     return const ['shell', 'wm', 'user-rotation'];
@@ -159,6 +203,8 @@ abstract final class DeviceRotationWindowManagerCommands {
 
   static List<List<String>> requestUserRotationOverride(int rotation) {
     return [
+      setAccelerometerRotation(false),
+      setSystemUserRotation(rotation),
       lockUserRotation(rotation),
       restoreFixedToUserRotation(
         const DeviceFixedToUserRotationSetting.enabled(),
@@ -180,31 +226,125 @@ abstract final class DeviceRotationWindowManagerCommands {
   static List<String> renewRotationReleaseLease({
     required String token,
     required Duration ttl,
+    bool? restoreAccelerometerRotation,
+    int? restoreSystemUserRotation,
   }) {
     final ttlSeconds = max(1, ttl.inSeconds);
-    final releaseScript = safeReleaseRotationRequest()
-        .map((command) => command.skip(1).join(' '))
-        .join('; ');
+    final releaseScript = _releaseRotationShellScript(allowFailure: true);
+    final persistRestoreScript = [
+      if (restoreAccelerometerRotation != null)
+        'write_file "\$accelerometer_file" '
+            '${_shellQuote(restoreAccelerometerRotation ? '1' : '0')}; ',
+      if (restoreSystemUserRotation != null)
+        'write_file "\$system_user_rotation_file" '
+            '${_shellQuote('${_normalizeRotation(restoreSystemUserRotation)}')}; ',
+    ].join();
+    final atomicWriteScript =
+        'write_file() { '
+        'file="\$1"; '
+        'value="\$2"; '
+        'tmp="\${file}.tmp.\$\$"; '
+        'printf %s "\$value" > "\$tmp" && mv -f "\$tmp" "\$file"; '
+        '}; ';
     final workerScript =
-        'sleep "\$1"; '
-        'current=\$(cat "\$2" 2>/dev/null); '
-        'if [ "\$current" = "\$3" ]; then '
+        'trap "" HUP; '
+        'token_file="\$1"; '
+        'deadline_file="\$2"; '
+        'pid_file="\$3"; '
+        'accelerometer_file="\$4"; '
+        'system_user_rotation_file="\$5"; '
+        'release_rotation() { '
         '$releaseScript; '
-        'rm -f "\$2"; '
-        'fi';
+        'rm -f "\$token_file" "\$deadline_file" "\$pid_file" '
+        '"\$accelerometer_file" "\$system_user_rotation_file"; '
+        '}; '
+        'while :; do '
+        'current=\$(cat "\$token_file" 2>/dev/null); '
+        'if [ -z "\$current" ]; then '
+        'release_rotation; '
+        'exit 0; '
+        'fi; '
+        'deadline=\$(cat "\$deadline_file" 2>/dev/null); '
+        'case "\$deadline" in ""|*[!0-9]*) release_rotation; exit 0;; esac; '
+        'now=\$(date +%s 2>/dev/null); '
+        'case "\$now" in ""|*[!0-9]*) now=0;; esac; '
+        'if [ "\$now" -ge "\$deadline" ]; then '
+        'release_rotation; '
+        'exit 0; '
+        'fi; '
+        'sleep 1; '
+        'done';
     final script =
         'token=${_shellQuote(token)}; '
-        'file=${_shellQuote(rotationReleaseLeaseTokenPath)}; '
+        'token_file=${_shellQuote(rotationReleaseLeaseTokenPath)}; '
+        'deadline_file=${_shellQuote(rotationReleaseLeaseDeadlinePath)}; '
+        'pid_file=${_shellQuote(rotationReleaseLeaseWatchdogPidPath)}; '
+        'accelerometer_file=${_shellQuote(rotationReleaseAccelerometerRotationPath)}; '
+        'system_user_rotation_file=${_shellQuote(rotationReleaseSystemUserRotationPath)}; '
         'ttl=$ttlSeconds; '
-        'printf %s "\$token" > "\$file"; '
+        'now=\$(date +%s 2>/dev/null); '
+        'case "\$now" in ""|*[!0-9]*) now=0;; esac; '
+        'deadline=\$((now + ttl)); '
+        '$atomicWriteScript'
+        'write_file "\$token_file" "\$token"; '
+        'write_file "\$deadline_file" "\$deadline"; '
+        '$persistRestoreScript'
+        'pid=\$(cat "\$pid_file" 2>/dev/null); '
+        'if [ -n "\$pid" ] && kill -0 "\$pid" 2>/dev/null; then exit 0; fi; '
         'nohup sh -c ${_shellQuote(workerScript)} '
-        'lease "\$ttl" "\$file" "\$token" >/dev/null 2>&1 &';
+        'lease "\$token_file" "\$deadline_file" "\$pid_file" '
+        '"\$accelerometer_file" "\$system_user_rotation_file" '
+        '>/dev/null 2>&1 & '
+        'write_file "\$pid_file" "\$!"';
+
+    return ['shell', 'sh', '-c', script];
+  }
+
+  static List<String> startRotationReleaseGuard({required String token}) {
+    final releaseScript = _releaseRotationShellScript(allowFailure: true);
+    final script =
+        'token=${_shellQuote(token)}; '
+        'token_file=${_shellQuote(rotationReleaseLeaseTokenPath)}; '
+        'deadline_file=${_shellQuote(rotationReleaseLeaseDeadlinePath)}; '
+        'pid_file=${_shellQuote(rotationReleaseLeaseWatchdogPidPath)}; '
+        'accelerometer_file=${_shellQuote(rotationReleaseAccelerometerRotationPath)}; '
+        'system_user_rotation_file=${_shellQuote(rotationReleaseSystemUserRotationPath)}; '
+        'write_file() { '
+        'file="\$1"; '
+        'value="\$2"; '
+        'tmp="\${file}.tmp.\$\$"; '
+        'printf %s "\$value" > "\$tmp" && mv -f "\$tmp" "\$file"; '
+        '}; '
+        'release_rotation() { '
+        'current=\$(cat "\$token_file" 2>/dev/null); '
+        'if [ "\$current" = "\$token" ] || [ -z "\$current" ]; then '
+        '$releaseScript; '
+        'rm -f "\$token_file" "\$deadline_file" "\$pid_file" '
+        '"\$accelerometer_file" "\$system_user_rotation_file"; '
+        'fi; '
+        '}; '
+        'trap release_rotation HUP INT TERM EXIT; '
+        'write_file "\$token_file" "\$token"; '
+        'while :; do '
+        'current=\$(cat "\$token_file" 2>/dev/null); '
+        '[ "\$current" = "\$token" ] || exit 0; '
+        'sleep 1; '
+        'done';
 
     return ['shell', 'sh', '-c', script];
   }
 
   static List<String> clearRotationReleaseLease() {
-    return const ['shell', 'rm', '-f', rotationReleaseLeaseTokenPath];
+    return const [
+      'shell',
+      'rm',
+      '-f',
+      rotationReleaseLeaseTokenPath,
+      rotationReleaseLeaseDeadlinePath,
+      rotationReleaseLeaseWatchdogPidPath,
+      rotationReleaseAccelerometerRotationPath,
+      rotationReleaseSystemUserRotationPath,
+    ];
   }
 
   static int _normalizeRotation(int rotation) {
@@ -213,6 +353,36 @@ abstract final class DeviceRotationWindowManagerCommands {
 
   static String _shellQuote(String value) {
     return "'${value.replaceAll("'", r"'\''")}'";
+  }
+
+  static String _releaseRotationShellScript({required bool allowFailure}) {
+    final failureSuffix = allowFailure ? ' || true' : '';
+    final windowManagerRelease = safeReleaseRotationRequest()
+        .map((command) {
+          final shellCommand = command.skip(1).join(' ');
+          return allowFailure ? '$shellCommand || true' : shellCommand;
+        })
+        .join('; ');
+    final restoreSystemUserRotation =
+        'restore_user_rotation=\$(cat "\$system_user_rotation_file" 2>/dev/null); '
+        'case "\$restore_user_rotation" in [0-3]) '
+        'settings put system user_rotation "\$restore_user_rotation"'
+        '$failureSuffix ;; '
+        '*) settings put system user_rotation 0$failureSuffix ;; '
+        'esac';
+    final restoreAccelerometerRotation =
+        'restore_accelerometer=\$(cat "\$accelerometer_file" 2>/dev/null); '
+        'case "\$restore_accelerometer" in '
+        '0|1) settings put system accelerometer_rotation "\$restore_accelerometer"'
+        '$failureSuffix ;; '
+        '*) settings put system accelerometer_rotation 1$failureSuffix ;; '
+        'esac';
+
+    return [
+      windowManagerRelease,
+      restoreSystemUserRotation,
+      restoreAccelerometerRotation,
+    ].join('; ');
   }
 }
 
@@ -376,6 +546,27 @@ abstract final class DeviceIgnoreOrientationRequestSetting {
   }
 }
 
+abstract final class DeviceSystemRotationSettings {
+  static bool parseAccelerometerRotation(String output) {
+    final normalized = output.trim().toLowerCase();
+    return switch (normalized) {
+      '1' || 'true' => true,
+      '0' || 'false' => false,
+      _ => throw FormatException(
+        'Unknown accelerometer_rotation output: $output',
+      ),
+    };
+  }
+
+  static int parseUserRotation(String output) {
+    final rotation = int.tryParse(output.trim());
+    if (rotation == null || rotation < 0 || rotation > 3) {
+      throw FormatException('Invalid system user_rotation output: $output');
+    }
+    return rotation;
+  }
+}
+
 class DeviceRotationRestoreRecord {
   const DeviceRotationRestoreRecord({
     required this.deviceId,
@@ -383,6 +574,8 @@ class DeviceRotationRestoreRecord {
     this.userRotation,
     this.fixedToUserRotation,
     this.ignoreOrientationRequest,
+    this.accelerometerRotation,
+    this.systemUserRotation,
   });
 
   final String deviceId;
@@ -390,6 +583,8 @@ class DeviceRotationRestoreRecord {
   final DeviceUserRotationSetting? userRotation;
   final DeviceFixedToUserRotationSetting? fixedToUserRotation;
   final bool? ignoreOrientationRequest;
+  final bool? accelerometerRotation;
+  final int? systemUserRotation;
 
   factory DeviceRotationRestoreRecord.fromJson(Map<String, Object?> json) {
     final deviceId = json['deviceId'] as String?;
@@ -401,6 +596,7 @@ class DeviceRotationRestoreRecord {
     final userRotation = json['userRotation'];
     final fixedToUserRotation = json['fixedToUserRotation'];
     final ignoreOrientationRequest = json['ignoreOrientationRequest'];
+    final accelerometerRotation = json['accelerometerRotation'];
 
     return DeviceRotationRestoreRecord(
       deviceId: deviceId,
@@ -418,6 +614,12 @@ class DeviceRotationRestoreRecord {
       ignoreOrientationRequest: ignoreOrientationRequest is bool
           ? ignoreOrientationRequest
           : null,
+      accelerometerRotation: accelerometerRotation is bool
+          ? accelerometerRotation
+          : null,
+      systemUserRotation: _readNullableSystemUserRotation(
+        json['systemUserRotation'],
+      ),
     );
   }
 
@@ -430,12 +632,29 @@ class DeviceRotationRestoreRecord {
         'fixedToUserRotation': fixedToUserRotation!.toJson(),
       if (ignoreOrientationRequest != null)
         'ignoreOrientationRequest': ignoreOrientationRequest,
+      if (accelerometerRotation != null)
+        'accelerometerRotation': accelerometerRotation,
+      if (systemUserRotation != null) 'systemUserRotation': systemUserRotation,
     };
   }
 
   static String fileNameForDeviceId(String deviceId) {
     final encoded = base64Url.encode(utf8.encode(deviceId)).replaceAll('=', '');
     return '$encoded.json';
+  }
+
+  static int? _readNullableSystemUserRotation(Object? value) {
+    if (value == null) {
+      return null;
+    }
+    if (value is! num) {
+      throw const FormatException('Invalid system user_rotation JSON value.');
+    }
+    final rotation = value.toInt();
+    if (rotation < 0 || rotation > 3) {
+      throw FormatException('Invalid system user_rotation JSON value: $value');
+    }
+    return rotation;
   }
 }
 
@@ -934,13 +1153,57 @@ class _ScrcpyControlClient {
   }
 }
 
+class DeviceRotationReleaseGuard {
+  DeviceRotationReleaseGuard._({
+    required Process process,
+    required this.deviceId,
+    required this.transportId,
+    required this.token,
+  }) : _process = process {
+    unawaited(_process.stdout.drain<void>().catchError((_) {}));
+    unawaited(_process.stderr.drain<void>().catchError((_) {}));
+  }
+
+  final String deviceId;
+  final int? transportId;
+  final String token;
+  final Process _process;
+  bool _stopped = false;
+
+  Future<int> get exitCode => _process.exitCode;
+
+  Future<void> stop() async {
+    if (_stopped) {
+      return;
+    }
+    _stopped = true;
+
+    try {
+      _process.kill(ProcessSignal.sigterm);
+    } catch (_) {}
+
+    try {
+      await _process.exitCode.timeout(const Duration(milliseconds: 700));
+      return;
+    } on TimeoutException {
+      try {
+        _process.kill(ProcessSignal.sigkill);
+      } catch (_) {}
+    }
+
+    try {
+      await _process.exitCode.timeout(const Duration(milliseconds: 700));
+    } catch (_) {}
+  }
+}
+
 class DevicePreviewService {
   const DevicePreviewService(this._paths);
 
   final PlatformPaths _paths;
 
   static final Random _rotationLeaseRandom = Random();
-  static const rotationReleaseLeaseTtl = Duration(seconds: 8);
+  static const rotationReleaseLeaseTtl = Duration(seconds: 5);
   static const _scrcpyVersion = '3.3.4';
   static const _scrcpyAssetPath =
       'assets/third_party/scrcpy/scrcpy-server-v3.3.4.jar';
@@ -951,6 +1214,10 @@ class DevicePreviewService {
     _ScreenrecordProfile(width: 720, height: 1280, bitRate: '4000000'),
     _ScreenrecordProfile(width: 540, height: 960, bitRate: '2500000'),
   ];
+
+  String newRotationReleaseToken() {
+    return _newRotationReleaseLeaseToken();
+  }
 
   Future<DevicePreviewStreamSession> startStream(
     String deviceId, {
@@ -2023,6 +2290,56 @@ class DevicePreviewService {
     );
   }
 
+  Future<bool> readAccelerometerRotation(
+    String deviceId, {
+    int? transportId,
+  }) async {
+    final output = await _runAdb(
+      deviceId,
+      DeviceRotationWindowManagerCommands.readAccelerometerRotation(),
+      transportId: transportId,
+    );
+
+    return DeviceSystemRotationSettings.parseAccelerometerRotation(output);
+  }
+
+  Future<void> restoreAccelerometerRotation(
+    String deviceId, {
+    int? transportId,
+    required bool enabled,
+  }) async {
+    await _runAdb(
+      deviceId,
+      DeviceRotationWindowManagerCommands.setAccelerometerRotation(enabled),
+      transportId: transportId,
+    );
+  }
+
+  Future<int> readSystemUserRotation(
+    String deviceId, {
+    int? transportId,
+  }) async {
+    final output = await _runAdb(
+      deviceId,
+      DeviceRotationWindowManagerCommands.readSystemUserRotation(),
+      transportId: transportId,
+    );
+
+    return DeviceSystemRotationSettings.parseUserRotation(output);
+  }
+
+  Future<void> restoreSystemUserRotation(
+    String deviceId, {
+    int? transportId,
+    required int rotation,
+  }) async {
+    await _runAdb(
+      deviceId,
+      DeviceRotationWindowManagerCommands.setSystemUserRotation(rotation),
+      transportId: transportId,
+    );
+  }
+
   Future<DeviceUserRotationSetting> readUserRotation(
     String deviceId, {
     int? transportId,
@@ -2124,15 +2441,41 @@ class DevicePreviewService {
   Future<void> renewRotationReleaseLease(
     String deviceId, {
     int? transportId,
+    String? token,
     Duration ttl = rotationReleaseLeaseTtl,
+    bool? restoreAccelerometerRotation,
+    int? restoreSystemUserRotation,
   }) async {
     await _runAdb(
       deviceId,
       DeviceRotationWindowManagerCommands.renewRotationReleaseLease(
-        token: _newRotationReleaseLeaseToken(),
+        token: token ?? _newRotationReleaseLeaseToken(),
         ttl: ttl,
+        restoreAccelerometerRotation: restoreAccelerometerRotation,
+        restoreSystemUserRotation: restoreSystemUserRotation,
       ),
       transportId: transportId,
+    );
+  }
+
+  Future<DeviceRotationReleaseGuard> startRotationReleaseGuard(
+    String deviceId, {
+    int? transportId,
+    required String token,
+  }) async {
+    final adbPath = _adbPath;
+    final process = await Process.start(adbPath, [
+      ..._adbTargetArgs(deviceId, transportId),
+      ...DeviceRotationWindowManagerCommands.startRotationReleaseGuard(
+        token: token,
+      ),
+    ], environment: _adbEnvironment);
+
+    return DeviceRotationReleaseGuard._(
+      process: process,
+      deviceId: deviceId,
+      transportId: transportId,
+      token: token,
     );
   }
 
@@ -2151,6 +2494,7 @@ class DevicePreviewService {
     String deviceId, {
     int? transportId,
     required int rotation,
+    String? releaseToken,
   }) async {
     final store = _DeviceRotationRestoreStore(_paths);
     DeviceRotationRestoreRecord? record;
@@ -2165,6 +2509,28 @@ class DevicePreviewService {
       DeviceUserRotationSetting? userRotation;
       DeviceFixedToUserRotationSetting? fixedToUserRotation;
       bool? ignoreOrientationRequest;
+      bool? accelerometerRotation;
+      int? systemUserRotation;
+
+      try {
+        accelerometerRotation = await readAccelerometerRotation(
+          deviceId,
+          transportId: transportId,
+        );
+      } catch (e) {
+        _debugLog(
+          'Unable to capture accelerometer_rotation before override: $e',
+        );
+      }
+
+      try {
+        systemUserRotation = await readSystemUserRotation(
+          deviceId,
+          transportId: transportId,
+        );
+      } catch (e) {
+        _debugLog('Unable to capture system user_rotation before override: $e');
+      }
 
       try {
         userRotation = await readUserRotation(
@@ -2203,19 +2569,43 @@ class DevicePreviewService {
         userRotation: userRotation,
         fixedToUserRotation: fixedToUserRotation,
         ignoreOrientationRequest: ignoreOrientationRequest,
+        accelerometerRotation: accelerometerRotation,
+        systemUserRotation: systemUserRotation,
       );
 
       await store.write(record);
     }
 
-    await renewRotationReleaseLease(deviceId, transportId: transportId);
+    await renewRotationReleaseLease(
+      deviceId,
+      transportId: transportId,
+      token: releaseToken,
+      restoreAccelerometerRotation: record.accelerometerRotation,
+      restoreSystemUserRotation: record.systemUserRotation,
+    );
 
-    final overrideCommands =
-        DeviceRotationWindowManagerCommands.requestUserRotationOverride(
-          rotation,
-        );
-    for (final args in overrideCommands) {
-      await _runAdb(deviceId, args, transportId: transportId);
+    try {
+      final overrideCommands =
+          DeviceRotationWindowManagerCommands.requestUserRotationOverride(
+            rotation,
+          );
+      for (final args in overrideCommands) {
+        await _runAdb(deviceId, args, transportId: transportId);
+      }
+
+      await renewRotationReleaseLease(
+        deviceId,
+        transportId: transportId,
+        token: releaseToken,
+        restoreAccelerometerRotation: record.accelerometerRotation,
+        restoreSystemUserRotation: record.systemUserRotation,
+      );
+    } catch (e) {
+      _debugLog(
+        'Unable to apply rotation override; releasing partial state: $e',
+      );
+      await releaseRotationRequest(deviceId, transportId: transportId);
+      rethrow;
     }
   }
 
@@ -2224,23 +2614,55 @@ class DevicePreviewService {
     int? transportId,
   }) async {
     final store = _DeviceRotationRestoreStore(_paths);
-    final record = await store.read(deviceId);
-    if (record == null) {
-      return false;
+    DeviceRotationRestoreRecord? record;
+    try {
+      record = await store.read(deviceId);
+    } catch (e) {
+      _debugLog('Unable to read rotation restore record before release: $e');
     }
 
+    var attemptedRelease = false;
     for (final args
         in DeviceRotationWindowManagerCommands.safeReleaseRotationRequest()) {
-      await _runAdb(deviceId, args, transportId: transportId);
+      try {
+        await _runAdb(deviceId, args, transportId: transportId);
+        attemptedRelease = true;
+      } catch (e) {
+        _debugLog('Unable to run rotation release command $args: $e');
+      }
+    }
+    try {
+      await restoreSystemUserRotation(
+        deviceId,
+        transportId: transportId,
+        rotation: record?.systemUserRotation ?? 0,
+      );
+      attemptedRelease = true;
+    } catch (e) {
+      _debugLog('Unable to restore system user_rotation: $e');
+    }
+    try {
+      await restoreAccelerometerRotation(
+        deviceId,
+        transportId: transportId,
+        enabled: record?.accelerometerRotation ?? true,
+      );
+      attemptedRelease = true;
+    } catch (e) {
+      _debugLog('Unable to restore accelerometer_rotation: $e');
     }
     try {
       await clearRotationReleaseLease(deviceId, transportId: transportId);
     } catch (e) {
       _debugLog('Unable to clear rotation release lease: $e');
     }
-    await store.delete(deviceId);
+    try {
+      await store.delete(deviceId);
+    } catch (e) {
+      _debugLog('Unable to delete rotation restore record: $e');
+    }
 
-    return true;
+    return attemptedRelease;
   }
 
   Future<bool> repairPendingRotationOverride(
