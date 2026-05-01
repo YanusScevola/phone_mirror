@@ -104,6 +104,9 @@ abstract final class DeviceDisplayRotation {
 }
 
 abstract final class DeviceRotationWindowManagerCommands {
+  static const rotationReleaseLeaseTokenPath =
+      '/data/local/tmp/phone_mirror_rotation_lease_token';
+
   static List<String> readUserRotation() {
     return const ['shell', 'wm', 'user-rotation'];
   }
@@ -138,11 +141,30 @@ abstract final class DeviceRotationWindowManagerCommands {
   }
 
   static List<String> allowOrientationRequests() {
-    return const ['shell', 'wm', 'set-ignore-orientation-request', 'false'];
+    return setIgnoreOrientationRequest(false);
+  }
+
+  static List<String> readIgnoreOrientationRequest() {
+    return const ['shell', 'wm', 'get-ignore-orientation-request'];
+  }
+
+  static List<String> setIgnoreOrientationRequest(bool ignore) {
+    return [
+      'shell',
+      'wm',
+      'set-ignore-orientation-request',
+      ignore ? 'true' : 'false',
+    ];
   }
 
   static List<List<String>> requestUserRotationOverride(int rotation) {
-    return [lockUserRotation(rotation)];
+    return [
+      lockUserRotation(rotation),
+      restoreFixedToUserRotation(
+        const DeviceFixedToUserRotationSetting.enabled(),
+      ),
+      setIgnoreOrientationRequest(true),
+    ];
   }
 
   static List<List<String>> safeReleaseRotationRequest() {
@@ -155,8 +177,42 @@ abstract final class DeviceRotationWindowManagerCommands {
     ];
   }
 
+  static List<String> renewRotationReleaseLease({
+    required String token,
+    required Duration ttl,
+  }) {
+    final ttlSeconds = max(1, ttl.inSeconds);
+    final releaseScript = safeReleaseRotationRequest()
+        .map((command) => command.skip(1).join(' '))
+        .join('; ');
+    final workerScript =
+        'sleep "\$1"; '
+        'current=\$(cat "\$2" 2>/dev/null); '
+        'if [ "\$current" = "\$3" ]; then '
+        '$releaseScript; '
+        'rm -f "\$2"; '
+        'fi';
+    final script =
+        'token=${_shellQuote(token)}; '
+        'file=${_shellQuote(rotationReleaseLeaseTokenPath)}; '
+        'ttl=$ttlSeconds; '
+        'printf %s "\$token" > "\$file"; '
+        'nohup sh -c ${_shellQuote(workerScript)} '
+        'lease "\$ttl" "\$file" "\$token" >/dev/null 2>&1 &';
+
+    return ['shell', 'sh', '-c', script];
+  }
+
+  static List<String> clearRotationReleaseLease() {
+    return const ['shell', 'rm', '-f', rotationReleaseLeaseTokenPath];
+  }
+
   static int _normalizeRotation(int rotation) {
     return DevicePreviewDisplayRotation.fromTurns(rotation / 4);
+  }
+
+  static String _shellQuote(String value) {
+    return "'${value.replaceAll("'", r"'\''")}'";
   }
 }
 
@@ -303,18 +359,37 @@ class DeviceFixedToUserRotationSetting {
   }
 }
 
+abstract final class DeviceIgnoreOrientationRequestSetting {
+  static bool parse(String output) {
+    final normalized = output.trim().toLowerCase();
+    final value =
+        RegExp(r'\b(true|false)\b').firstMatch(normalized)?.group(1) ??
+        RegExp(r'\b(1|0)\b').firstMatch(normalized)?.group(1);
+
+    return switch (value) {
+      'true' || '1' => true,
+      'false' || '0' => false,
+      _ => throw FormatException(
+        'Unknown ignore-orientation-request output: $output',
+      ),
+    };
+  }
+}
+
 class DeviceRotationRestoreRecord {
   const DeviceRotationRestoreRecord({
     required this.deviceId,
     required this.capturedAt,
     this.userRotation,
     this.fixedToUserRotation,
+    this.ignoreOrientationRequest,
   });
 
   final String deviceId;
   final DateTime capturedAt;
   final DeviceUserRotationSetting? userRotation;
   final DeviceFixedToUserRotationSetting? fixedToUserRotation;
+  final bool? ignoreOrientationRequest;
 
   factory DeviceRotationRestoreRecord.fromJson(Map<String, Object?> json) {
     final deviceId = json['deviceId'] as String?;
@@ -325,6 +400,7 @@ class DeviceRotationRestoreRecord {
 
     final userRotation = json['userRotation'];
     final fixedToUserRotation = json['fixedToUserRotation'];
+    final ignoreOrientationRequest = json['ignoreOrientationRequest'];
 
     return DeviceRotationRestoreRecord(
       deviceId: deviceId,
@@ -339,6 +415,9 @@ class DeviceRotationRestoreRecord {
               Map<String, Object?>.from(fixedToUserRotation),
             )
           : null,
+      ignoreOrientationRequest: ignoreOrientationRequest is bool
+          ? ignoreOrientationRequest
+          : null,
     );
   }
 
@@ -349,6 +428,8 @@ class DeviceRotationRestoreRecord {
       if (userRotation != null) 'userRotation': userRotation!.toJson(),
       if (fixedToUserRotation != null)
         'fixedToUserRotation': fixedToUserRotation!.toJson(),
+      if (ignoreOrientationRequest != null)
+        'ignoreOrientationRequest': ignoreOrientationRequest,
     };
   }
 
@@ -858,6 +939,8 @@ class DevicePreviewService {
 
   final PlatformPaths _paths;
 
+  static final Random _rotationLeaseRandom = Random();
+  static const rotationReleaseLeaseTtl = Duration(seconds: 8);
   static const _scrcpyVersion = '3.3.4';
   static const _scrcpyAssetPath =
       'assets/third_party/scrcpy/scrcpy-server-v3.3.4.jar';
@@ -2002,13 +2085,64 @@ class DevicePreviewService {
     );
   }
 
+  Future<bool> readIgnoreOrientationRequest(
+    String deviceId, {
+    int? transportId,
+  }) async {
+    final output = await _runAdb(
+      deviceId,
+      DeviceRotationWindowManagerCommands.readIgnoreOrientationRequest(),
+      transportId: transportId,
+    );
+
+    return DeviceIgnoreOrientationRequestSetting.parse(output);
+  }
+
+  Future<void> restoreIgnoreOrientationRequest(
+    String deviceId, {
+    int? transportId,
+    required bool ignore,
+  }) async {
+    await _runAdb(
+      deviceId,
+      DeviceRotationWindowManagerCommands.setIgnoreOrientationRequest(ignore),
+      transportId: transportId,
+    );
+  }
+
   Future<void> resetIgnoreOrientationRequest(
+    String deviceId, {
+    int? transportId,
+  }) async {
+    await restoreIgnoreOrientationRequest(
+      deviceId,
+      transportId: transportId,
+      ignore: false,
+    );
+  }
+
+  Future<void> renewRotationReleaseLease(
+    String deviceId, {
+    int? transportId,
+    Duration ttl = rotationReleaseLeaseTtl,
+  }) async {
+    await _runAdb(
+      deviceId,
+      DeviceRotationWindowManagerCommands.renewRotationReleaseLease(
+        token: _newRotationReleaseLeaseToken(),
+        ttl: ttl,
+      ),
+      transportId: transportId,
+    );
+  }
+
+  Future<void> clearRotationReleaseLease(
     String deviceId, {
     int? transportId,
   }) async {
     await _runAdb(
       deviceId,
-      DeviceRotationWindowManagerCommands.allowOrientationRequests(),
+      DeviceRotationWindowManagerCommands.clearRotationReleaseLease(),
       transportId: transportId,
     );
   }
@@ -2030,6 +2164,7 @@ class DevicePreviewService {
     if (record == null) {
       DeviceUserRotationSetting? userRotation;
       DeviceFixedToUserRotationSetting? fixedToUserRotation;
+      bool? ignoreOrientationRequest;
 
       try {
         userRotation = await readUserRotation(
@@ -2051,21 +2186,37 @@ class DevicePreviewService {
         );
       }
 
+      try {
+        ignoreOrientationRequest = await readIgnoreOrientationRequest(
+          deviceId,
+          transportId: transportId,
+        );
+      } catch (e) {
+        _debugLog(
+          'Unable to capture ignore-orientation-request before override: $e',
+        );
+      }
+
       record = DeviceRotationRestoreRecord(
         deviceId: deviceId,
         capturedAt: DateTime.now().toUtc(),
         userRotation: userRotation,
         fixedToUserRotation: fixedToUserRotation,
+        ignoreOrientationRequest: ignoreOrientationRequest,
       );
 
       await store.write(record);
     }
 
-    await lockUserRotation(
-      deviceId,
-      transportId: transportId,
-      rotation: rotation,
-    );
+    await renewRotationReleaseLease(deviceId, transportId: transportId);
+
+    final overrideCommands =
+        DeviceRotationWindowManagerCommands.requestUserRotationOverride(
+          rotation,
+        );
+    for (final args in overrideCommands) {
+      await _runAdb(deviceId, args, transportId: transportId);
+    }
   }
 
   Future<bool> releaseRotationRequest(
@@ -2078,20 +2229,14 @@ class DevicePreviewService {
       return false;
     }
 
-    await restoreUserRotation(
-      deviceId,
-      transportId: transportId,
-      setting: const DeviceUserRotationSetting.free(),
-    );
-    await restoreFixedToUserRotation(
-      deviceId,
-      transportId: transportId,
-      setting: const DeviceFixedToUserRotationSetting.disabled(),
-    );
+    for (final args
+        in DeviceRotationWindowManagerCommands.safeReleaseRotationRequest()) {
+      await _runAdb(deviceId, args, transportId: transportId);
+    }
     try {
-      await resetIgnoreOrientationRequest(deviceId, transportId: transportId);
+      await clearRotationReleaseLease(deviceId, transportId: transportId);
     } catch (e) {
-      _debugLog('Unable to reset ignore-orientation-request: $e');
+      _debugLog('Unable to clear rotation release lease: $e');
     }
     await store.delete(deviceId);
 
@@ -2569,6 +2714,11 @@ class DevicePreviewService {
 
   void _debugLog(String message) {
     developer.log(message, name: 'DevicePreviewService');
+  }
+
+  String _newRotationReleaseLeaseToken() {
+    final random = _rotationLeaseRandom.nextInt(1 << 32).toRadixString(16);
+    return '${DateTime.now().microsecondsSinceEpoch}-$random';
   }
 }
 

@@ -186,4 +186,26 @@ void main() {
       expect(previewRotationAnimationDelta(0, 0.5), 0.5);
     });
   });
+
+  group('Forced preview rotation sync', () {
+    test('keeps target rotation when device reports old orientation', () {
+      expect(
+        previewRotationAfterForcedDeviceRequest(
+          targetRotation: 1,
+          observedRotation: 0,
+        ),
+        1,
+      );
+    });
+
+    test('accepts observed rotation after it reaches the target', () {
+      expect(
+        previewRotationAfterForcedDeviceRequest(
+          targetRotation: 5,
+          observedRotation: 1,
+        ),
+        1,
+      );
+    });
+  });
 }

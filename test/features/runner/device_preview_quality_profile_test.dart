@@ -113,24 +113,23 @@ mGlobalConfiguration={1.0 winConfig={ mDisplayRotation=ROTATION_2 mRotation=ROTA
   });
 
   group('DeviceRotationWindowManagerCommands', () {
-    test('rotation request uses only user rotation', () {
+    test('rotation request forces WindowManager orientation override', () {
       final commands =
           DeviceRotationWindowManagerCommands.requestUserRotationOverride(5);
 
       expect(commands, [
         ['shell', 'wm', 'user-rotation', 'lock', '1'],
+        ['shell', 'wm', 'fixed-to-user-rotation', 'enabled'],
+        ['shell', 'wm', 'set-ignore-orientation-request', 'true'],
       ]);
       expect(
         DeviceRotationWindowManagerCommands.requestUserRotationOverride(-1),
         [
           ['shell', 'wm', 'user-rotation', 'lock', '3'],
+          ['shell', 'wm', 'fixed-to-user-rotation', 'enabled'],
+          ['shell', 'wm', 'set-ignore-orientation-request', 'true'],
         ],
       );
-      expect(
-        commands.any((command) => command.contains('fixed-to-user-rotation')),
-        isFalse,
-      );
-      expect(commands.any((command) => command.contains('enabled')), isFalse);
     });
 
     test('builds safe release commands for WindowManager blockers', () {
@@ -145,6 +144,40 @@ mGlobalConfiguration={1.0 winConfig={ mDisplayRotation=ROTATION_2 mRotation=ROTA
       ]);
       expect(flatCommands, isNot(contains('enabled')));
       expect(flatCommands, isNot(contains('default')));
+    });
+
+    test('builds guarded device-side release lease command', () {
+      final command =
+          DeviceRotationWindowManagerCommands.renewRotationReleaseLease(
+            token: 'lease-token-1',
+            ttl: const Duration(seconds: 8),
+          );
+      final script = command[3];
+
+      expect(command.take(3), ['shell', 'sh', '-c']);
+      expect(script, contains("token='lease-token-1'"));
+      expect(
+        script,
+        contains(
+          DeviceRotationWindowManagerCommands.rotationReleaseLeaseTokenPath,
+        ),
+      );
+      expect(script, contains('sleep "\$1"'));
+      expect(script, contains('if [ "\$current" = "\$3" ]; then'));
+      expect(script, contains('wm user-rotation free'));
+      expect(script, contains('wm fixed-to-user-rotation disabled'));
+      expect(script, contains('wm set-ignore-orientation-request false'));
+      expect(script, contains('rm -f "\$2"'));
+      expect(script, isNot(contains('user-rotation lock')));
+    });
+
+    test('builds lease clear command', () {
+      expect(DeviceRotationWindowManagerCommands.clearRotationReleaseLease(), [
+        'shell',
+        'rm',
+        '-f',
+        DeviceRotationWindowManagerCommands.rotationReleaseLeaseTokenPath,
+      ]);
     });
   });
 
@@ -209,6 +242,26 @@ mGlobalConfiguration={1.0 winConfig={ mDisplayRotation=ROTATION_2 mRotation=ROTA
     });
   });
 
+  group('DeviceIgnoreOrientationRequestSetting', () {
+    test('parses adb ignore-orientation-request output', () {
+      expect(
+        DeviceIgnoreOrientationRequestSetting.parse(
+          'ignoreOrientationRequest true for displayId=0\n',
+        ),
+        isTrue,
+      );
+      expect(DeviceIgnoreOrientationRequestSetting.parse('false\n'), isFalse);
+      expect(DeviceIgnoreOrientationRequestSetting.parse('1\n'), isTrue);
+      expect(DeviceIgnoreOrientationRequestSetting.parse('0\n'), isFalse);
+      expect(
+        DeviceIgnoreOrientationRequestSetting.parse(
+          'displayId=0 ignoreOrientationRequest true\n',
+        ),
+        isTrue,
+      );
+    });
+  });
+
   group('DeviceRotationRestoreRecord', () {
     test('round-trips JSON', () {
       final record = DeviceRotationRestoreRecord(
@@ -216,6 +269,7 @@ mGlobalConfiguration={1.0 winConfig={ mDisplayRotation=ROTATION_2 mRotation=ROTA
         capturedAt: DateTime.utc(2026, 4, 30, 10, 15),
         userRotation: const DeviceUserRotationSetting.locked(1),
         fixedToUserRotation: const DeviceFixedToUserRotationSetting.disabled(),
+        ignoreOrientationRequest: true,
       );
 
       final restored = DeviceRotationRestoreRecord.fromJson(record.toJson());
@@ -228,6 +282,7 @@ mGlobalConfiguration={1.0 winConfig={ mDisplayRotation=ROTATION_2 mRotation=ROTA
         restored.fixedToUserRotation?.mode,
         DeviceFixedToUserRotationMode.disabled,
       );
+      expect(restored.ignoreOrientationRequest, isTrue);
     });
 
     test('uses a filesystem-safe file name', () {
