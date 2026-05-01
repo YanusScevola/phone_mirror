@@ -114,6 +114,12 @@ abstract final class DeviceRotationWindowManagerCommands {
       '/data/local/tmp/phone_mirror_rotation_accelerometer_rotation';
   static const rotationReleaseSystemUserRotationPath =
       '/data/local/tmp/phone_mirror_rotation_system_user_rotation';
+  static const rotationReleaseUserRotationPath =
+      '/data/local/tmp/phone_mirror_rotation_user_rotation';
+  static const rotationReleaseFixedToUserRotationPath =
+      '/data/local/tmp/phone_mirror_rotation_fixed_to_user_rotation';
+  static const rotationReleaseIgnoreOrientationRequestPath =
+      '/data/local/tmp/phone_mirror_rotation_ignore_orientation_request';
 
   static List<String> readAccelerometerRotation() {
     return const [
@@ -217,21 +223,55 @@ abstract final class DeviceRotationWindowManagerCommands {
     return [
       restoreUserRotation(const DeviceUserRotationSetting.free()),
       restoreFixedToUserRotation(
-        const DeviceFixedToUserRotationSetting.disabled(),
+        const DeviceFixedToUserRotationSetting.systemDefault(),
       ),
       allowOrientationRequests(),
+    ];
+  }
+
+  static List<List<String>> restoreRotationRequest({
+    DeviceUserRotationSetting? userRotation,
+    DeviceFixedToUserRotationSetting? fixedToUserRotation,
+    bool? ignoreOrientationRequest,
+    int? systemUserRotation,
+    bool? accelerometerRotation,
+  }) {
+    return [
+      restoreUserRotation(
+        userRotation ?? const DeviceUserRotationSetting.free(),
+      ),
+      restoreFixedToUserRotation(
+        fixedToUserRotation ??
+            const DeviceFixedToUserRotationSetting.systemDefault(),
+      ),
+      setIgnoreOrientationRequest(ignoreOrientationRequest ?? false),
+      setSystemUserRotation(systemUserRotation ?? 0),
+      setAccelerometerRotation(accelerometerRotation ?? true),
     ];
   }
 
   static List<String> renewRotationReleaseLease({
     required String token,
     required Duration ttl,
+    DeviceUserRotationSetting? restoreUserRotation,
+    DeviceFixedToUserRotationSetting? restoreFixedToUserRotation,
+    bool? restoreIgnoreOrientationRequest,
     bool? restoreAccelerometerRotation,
     int? restoreSystemUserRotation,
+    bool restartWatchdog = false,
   }) {
     final ttlSeconds = max(1, ttl.inSeconds);
     final releaseScript = _releaseRotationShellScript(allowFailure: true);
     final persistRestoreScript = [
+      if (restoreUserRotation != null)
+        'write_file "\$user_rotation_file" '
+            '${_shellQuote(_userRotationLeaseValue(restoreUserRotation))}; ',
+      if (restoreFixedToUserRotation != null)
+        'write_file "\$fixed_to_user_rotation_file" '
+            '${_shellQuote(restoreFixedToUserRotation.toAdbFixedToUserRotationArg())}; ',
+      if (restoreIgnoreOrientationRequest != null)
+        'write_file "\$ignore_orientation_request_file" '
+            '${_shellQuote(restoreIgnoreOrientationRequest ? 'true' : 'false')}; ',
       if (restoreAccelerometerRotation != null)
         'write_file "\$accelerometer_file" '
             '${_shellQuote(restoreAccelerometerRotation ? '1' : '0')}; ',
@@ -248,22 +288,27 @@ abstract final class DeviceRotationWindowManagerCommands {
         '}; ';
     final workerScript =
         'trap "" HUP; '
-        'token_file="\$1"; '
-        'deadline_file="\$2"; '
-        'pid_file="\$3"; '
-        'accelerometer_file="\$4"; '
-        'system_user_rotation_file="\$5"; '
+        'expected_token="\$1"; '
+        'token_file="\$2"; '
+        'deadline_file="\$3"; '
+        'pid_file="\$4"; '
+        'accelerometer_file="\$5"; '
+        'system_user_rotation_file="\$6"; '
+        'user_rotation_file="\$7"; '
+        'fixed_to_user_rotation_file="\$8"; '
+        'ignore_orientation_request_file="\$9"; '
         'release_rotation() { '
+        'current=\$(cat "\$token_file" 2>/dev/null); '
+        '[ "\$current" = "\$expected_token" ] || return 0; '
         '$releaseScript; '
         'rm -f "\$token_file" "\$deadline_file" "\$pid_file" '
-        '"\$accelerometer_file" "\$system_user_rotation_file"; '
+        '"\$accelerometer_file" "\$system_user_rotation_file" '
+        '"\$user_rotation_file" "\$fixed_to_user_rotation_file" '
+        '"\$ignore_orientation_request_file"; '
         '}; '
         'while :; do '
         'current=\$(cat "\$token_file" 2>/dev/null); '
-        'if [ -z "\$current" ]; then '
-        'release_rotation; '
-        'exit 0; '
-        'fi; '
+        '[ "\$current" = "\$expected_token" ] || exit 0; '
         'deadline=\$(cat "\$deadline_file" 2>/dev/null); '
         'case "\$deadline" in ""|*[!0-9]*) release_rotation; exit 0;; esac; '
         'now=\$(date +%s 2>/dev/null); '
@@ -281,7 +326,11 @@ abstract final class DeviceRotationWindowManagerCommands {
         'pid_file=${_shellQuote(rotationReleaseLeaseWatchdogPidPath)}; '
         'accelerometer_file=${_shellQuote(rotationReleaseAccelerometerRotationPath)}; '
         'system_user_rotation_file=${_shellQuote(rotationReleaseSystemUserRotationPath)}; '
+        'user_rotation_file=${_shellQuote(rotationReleaseUserRotationPath)}; '
+        'fixed_to_user_rotation_file=${_shellQuote(rotationReleaseFixedToUserRotationPath)}; '
+        'ignore_orientation_request_file=${_shellQuote(rotationReleaseIgnoreOrientationRequestPath)}; '
         'ttl=$ttlSeconds; '
+        'restart_watchdog=${restartWatchdog ? '1' : '0'}; '
         'now=\$(date +%s 2>/dev/null); '
         'case "\$now" in ""|*[!0-9]*) now=0;; esac; '
         'deadline=\$((now + ttl)); '
@@ -289,13 +338,25 @@ abstract final class DeviceRotationWindowManagerCommands {
         'write_file "\$token_file" "\$token"; '
         'write_file "\$deadline_file" "\$deadline"; '
         '$persistRestoreScript'
-        'pid=\$(cat "\$pid_file" 2>/dev/null); '
-        'if [ -n "\$pid" ] && kill -0 "\$pid" 2>/dev/null; then exit 0; fi; '
+        'pid_entry=\$(cat "\$pid_file" 2>/dev/null); '
+        'pid_token=\${pid_entry%% *}; '
+        'pid=\${pid_entry#* }; '
+        '[ "\$pid" = "\$pid_entry" ] && pid=; '
+        'case "\$pid" in ""|*[!0-9]*) pid=;; esac; '
+        'if [ -n "\$pid" ] && kill -0 "\$pid" 2>/dev/null; then '
+        'if [ "\$pid_token" = "\$token" ]; then '
+        'if [ "\$restart_watchdog" = "1" ]; then '
+        'kill "\$pid" 2>/dev/null || true; '
+        'else exit 0; fi; '
+        'fi; '
+        'fi; '
         'nohup sh -c ${_shellQuote(workerScript)} '
-        'lease "\$token_file" "\$deadline_file" "\$pid_file" '
+        'lease "\$token" "\$token_file" "\$deadline_file" "\$pid_file" '
         '"\$accelerometer_file" "\$system_user_rotation_file" '
+        '"\$user_rotation_file" "\$fixed_to_user_rotation_file" '
+        '"\$ignore_orientation_request_file" '
         '>/dev/null 2>&1 & '
-        'write_file "\$pid_file" "\$!"';
+        'write_file "\$pid_file" "\$token \$!"';
 
     return ['shell', 'sh', '-c', script];
   }
@@ -309,6 +370,9 @@ abstract final class DeviceRotationWindowManagerCommands {
         'pid_file=${_shellQuote(rotationReleaseLeaseWatchdogPidPath)}; '
         'accelerometer_file=${_shellQuote(rotationReleaseAccelerometerRotationPath)}; '
         'system_user_rotation_file=${_shellQuote(rotationReleaseSystemUserRotationPath)}; '
+        'user_rotation_file=${_shellQuote(rotationReleaseUserRotationPath)}; '
+        'fixed_to_user_rotation_file=${_shellQuote(rotationReleaseFixedToUserRotationPath)}; '
+        'ignore_orientation_request_file=${_shellQuote(rotationReleaseIgnoreOrientationRequestPath)}; '
         'write_file() { '
         'file="\$1"; '
         'value="\$2"; '
@@ -317,10 +381,12 @@ abstract final class DeviceRotationWindowManagerCommands {
         '}; '
         'release_rotation() { '
         'current=\$(cat "\$token_file" 2>/dev/null); '
-        'if [ "\$current" = "\$token" ] || [ -z "\$current" ]; then '
+        'if [ "\$current" = "\$token" ]; then '
         '$releaseScript; '
         'rm -f "\$token_file" "\$deadline_file" "\$pid_file" '
-        '"\$accelerometer_file" "\$system_user_rotation_file"; '
+        '"\$accelerometer_file" "\$system_user_rotation_file" '
+        '"\$user_rotation_file" "\$fixed_to_user_rotation_file" '
+        '"\$ignore_orientation_request_file"; '
         'fi; '
         '}; '
         'trap release_rotation HUP INT TERM EXIT; '
@@ -344,6 +410,9 @@ abstract final class DeviceRotationWindowManagerCommands {
       rotationReleaseLeaseWatchdogPidPath,
       rotationReleaseAccelerometerRotationPath,
       rotationReleaseSystemUserRotationPath,
+      rotationReleaseUserRotationPath,
+      rotationReleaseFixedToUserRotationPath,
+      rotationReleaseIgnoreOrientationRequestPath,
     ];
   }
 
@@ -355,14 +424,47 @@ abstract final class DeviceRotationWindowManagerCommands {
     return "'${value.replaceAll("'", r"'\''")}'";
   }
 
+  static String _userRotationLeaseValue(DeviceUserRotationSetting setting) {
+    return switch (setting.mode) {
+      DeviceUserRotationMode.free => 'free',
+      DeviceUserRotationMode.locked => 'lock ${setting.rotation ?? 0}',
+    };
+  }
+
   static String _releaseRotationShellScript({required bool allowFailure}) {
     final failureSuffix = allowFailure ? ' || true' : '';
-    final windowManagerRelease = safeReleaseRotationRequest()
-        .map((command) {
-          final shellCommand = command.skip(1).join(' ');
-          return allowFailure ? '$shellCommand || true' : shellCommand;
-        })
-        .join('; ');
+    final restoreUserRotation =
+        'restore_user_rotation=\$(cat "\$user_rotation_file" 2>/dev/null); '
+        'restore_user_mode=\${restore_user_rotation%% *}; '
+        'restore_user_value=\${restore_user_rotation#* }; '
+        'case "\$restore_user_mode" in '
+        'free) wm user-rotation free$failureSuffix ;; '
+        'lock|locked) case "\$restore_user_value" in '
+        '[0-3]) wm user-rotation lock "\$restore_user_value"'
+        '$failureSuffix ;; '
+        '*) wm user-rotation free$failureSuffix ;; '
+        'esac ;; '
+        '*) wm user-rotation free$failureSuffix ;; '
+        'esac';
+    final restoreFixedToUserRotation =
+        'restore_fixed_to_user_rotation=\$(cat '
+        '"\$fixed_to_user_rotation_file" 2>/dev/null); '
+        'case "\$restore_fixed_to_user_rotation" in '
+        'enabled|disabled|default|enabled_if_no_auto_rotation) '
+        'wm fixed-to-user-rotation "\$restore_fixed_to_user_rotation"'
+        '$failureSuffix ;; '
+        '*) wm fixed-to-user-rotation default$failureSuffix ;; '
+        'esac';
+    final restoreIgnoreOrientationRequest =
+        'restore_ignore_orientation_request=\$(cat '
+        '"\$ignore_orientation_request_file" 2>/dev/null); '
+        'case "\$restore_ignore_orientation_request" in '
+        'true|false) wm set-ignore-orientation-request '
+        '"\$restore_ignore_orientation_request"$failureSuffix ;; '
+        '1) wm set-ignore-orientation-request true$failureSuffix ;; '
+        '0) wm set-ignore-orientation-request false$failureSuffix ;; '
+        '*) wm set-ignore-orientation-request false$failureSuffix ;; '
+        'esac';
     final restoreSystemUserRotation =
         'restore_user_rotation=\$(cat "\$system_user_rotation_file" 2>/dev/null); '
         'case "\$restore_user_rotation" in [0-3]) '
@@ -379,7 +481,9 @@ abstract final class DeviceRotationWindowManagerCommands {
         'esac';
 
     return [
-      windowManagerRelease,
+      restoreUserRotation,
+      restoreFixedToUserRotation,
+      restoreIgnoreOrientationRequest,
       restoreSystemUserRotation,
       restoreAccelerometerRotation,
     ].join('; ');
@@ -465,7 +569,12 @@ class DeviceUserRotationSetting {
   }
 }
 
-enum DeviceFixedToUserRotationMode { enabled, disabled, systemDefault }
+enum DeviceFixedToUserRotationMode {
+  enabled,
+  disabled,
+  systemDefault,
+  enabledIfNoAutoRotation,
+}
 
 class DeviceFixedToUserRotationSetting {
   const DeviceFixedToUserRotationSetting.enabled()
@@ -476,6 +585,9 @@ class DeviceFixedToUserRotationSetting {
 
   const DeviceFixedToUserRotationSetting.systemDefault()
     : mode = DeviceFixedToUserRotationMode.systemDefault;
+
+  const DeviceFixedToUserRotationSetting.enabledIfNoAutoRotation()
+    : mode = DeviceFixedToUserRotationMode.enabledIfNoAutoRotation;
 
   final DeviceFixedToUserRotationMode mode;
 
@@ -494,6 +606,8 @@ class DeviceFixedToUserRotationSetting {
       'enabled' => const DeviceFixedToUserRotationSetting.enabled(),
       'disabled' => const DeviceFixedToUserRotationSetting.disabled(),
       'default' => const DeviceFixedToUserRotationSetting.systemDefault(),
+      'enabled_if_no_auto_rotation' =>
+        const DeviceFixedToUserRotationSetting.enabledIfNoAutoRotation(),
       _ => throw FormatException(
         'Unknown fixed-to-user-rotation output: $output',
       ),
@@ -506,6 +620,8 @@ class DeviceFixedToUserRotationSetting {
       'enabled' => const DeviceFixedToUserRotationSetting.enabled(),
       'disabled' => const DeviceFixedToUserRotationSetting.disabled(),
       'default' => const DeviceFixedToUserRotationSetting.systemDefault(),
+      'enabled_if_no_auto_rotation' =>
+        const DeviceFixedToUserRotationSetting.enabledIfNoAutoRotation(),
       _ => throw FormatException(
         'Unknown fixed-to-user-rotation JSON mode: $mode',
       ),
@@ -517,6 +633,9 @@ class DeviceFixedToUserRotationSetting {
       DeviceFixedToUserRotationMode.enabled => const {'mode': 'enabled'},
       DeviceFixedToUserRotationMode.disabled => const {'mode': 'disabled'},
       DeviceFixedToUserRotationMode.systemDefault => const {'mode': 'default'},
+      DeviceFixedToUserRotationMode.enabledIfNoAutoRotation => const {
+        'mode': 'enabled_if_no_auto_rotation',
+      },
     };
   }
 
@@ -525,6 +644,8 @@ class DeviceFixedToUserRotationSetting {
       DeviceFixedToUserRotationMode.enabled => 'enabled',
       DeviceFixedToUserRotationMode.disabled => 'disabled',
       DeviceFixedToUserRotationMode.systemDefault => 'default',
+      DeviceFixedToUserRotationMode.enabledIfNoAutoRotation =>
+        'enabled_if_no_auto_rotation',
     };
   }
 }
@@ -2443,16 +2564,26 @@ class DevicePreviewService {
     int? transportId,
     String? token,
     Duration ttl = rotationReleaseLeaseTtl,
+    DeviceUserRotationSetting? restoreUserRotation,
+    DeviceFixedToUserRotationSetting? restoreFixedToUserRotation,
+    bool? restoreIgnoreOrientationRequest,
     bool? restoreAccelerometerRotation,
     int? restoreSystemUserRotation,
+    bool restartWatchdog = false,
   }) async {
+    final leaseToken = token ?? _newRotationReleaseLeaseToken();
+    _debugLog('Renewing rotation lease for $deviceId token=$leaseToken.');
     await _runAdb(
       deviceId,
       DeviceRotationWindowManagerCommands.renewRotationReleaseLease(
-        token: token ?? _newRotationReleaseLeaseToken(),
+        token: leaseToken,
         ttl: ttl,
+        restoreUserRotation: restoreUserRotation,
+        restoreFixedToUserRotation: restoreFixedToUserRotation,
+        restoreIgnoreOrientationRequest: restoreIgnoreOrientationRequest,
         restoreAccelerometerRotation: restoreAccelerometerRotation,
         restoreSystemUserRotation: restoreSystemUserRotation,
+        restartWatchdog: restartWatchdog,
       ),
       transportId: transportId,
     );
@@ -2574,29 +2705,63 @@ class DevicePreviewService {
       );
 
       await store.write(record);
+      _debugLog(
+        'Captured rotation restore state for $deviceId before override.',
+      );
     }
 
+    final leaseToken = releaseToken ?? _newRotationReleaseLeaseToken();
     await renewRotationReleaseLease(
       deviceId,
       transportId: transportId,
-      token: releaseToken,
+      token: leaseToken,
+      restoreUserRotation: record.userRotation,
+      restoreFixedToUserRotation: record.fixedToUserRotation,
+      restoreIgnoreOrientationRequest: record.ignoreOrientationRequest,
       restoreAccelerometerRotation: record.accelerometerRotation,
       restoreSystemUserRotation: record.systemUserRotation,
+      restartWatchdog: true,
     );
 
     try {
+      _debugLog(
+        'Applying rotation override for $deviceId rotation=$rotation '
+        'token=$leaseToken.',
+      );
       final overrideCommands =
           DeviceRotationWindowManagerCommands.requestUserRotationOverride(
             rotation,
           );
       for (final args in overrideCommands) {
-        await _runAdb(deviceId, args, transportId: transportId);
+        final isCoreUserRotationLock =
+            args.length >= 5 &&
+            args[0] == 'shell' &&
+            args[1] == 'wm' &&
+            args[2] == 'user-rotation' &&
+            args[3] == 'lock';
+        final isRequiredSettingsWrite =
+            args.length >= 5 &&
+            args[0] == 'shell' &&
+            args[1] == 'settings' &&
+            args[2] == 'put';
+        final isRequired = isCoreUserRotationLock || isRequiredSettingsWrite;
+        try {
+          await _runAdb(deviceId, args, transportId: transportId);
+        } catch (e) {
+          if (isRequired) {
+            rethrow;
+          }
+          _debugLog('Optional rotation override command failed $args: $e');
+        }
       }
 
       await renewRotationReleaseLease(
         deviceId,
         transportId: transportId,
-        token: releaseToken,
+        token: leaseToken,
+        restoreUserRotation: record.userRotation,
+        restoreFixedToUserRotation: record.fixedToUserRotation,
+        restoreIgnoreOrientationRequest: record.ignoreOrientationRequest,
         restoreAccelerometerRotation: record.accelerometerRotation,
         restoreSystemUserRotation: record.systemUserRotation,
       );
@@ -2621,54 +2786,59 @@ class DevicePreviewService {
       _debugLog('Unable to read rotation restore record before release: $e');
     }
 
+    _debugLog('Releasing rotation override for $deviceId.');
     var attemptedRelease = false;
     for (final args
-        in DeviceRotationWindowManagerCommands.safeReleaseRotationRequest()) {
+        in DeviceRotationWindowManagerCommands.restoreRotationRequest(
+          userRotation: record?.userRotation,
+          fixedToUserRotation: record?.fixedToUserRotation,
+          ignoreOrientationRequest: record?.ignoreOrientationRequest,
+          systemUserRotation: record?.systemUserRotation,
+          accelerometerRotation: record?.accelerometerRotation,
+        )) {
       try {
         await _runAdb(deviceId, args, transportId: transportId);
         attemptedRelease = true;
       } catch (e) {
+        if (!_isAdbDeviceNotFoundError(e)) {
+          attemptedRelease = true;
+        }
         _debugLog('Unable to run rotation release command $args: $e');
       }
-    }
-    try {
-      await restoreSystemUserRotation(
-        deviceId,
-        transportId: transportId,
-        rotation: record?.systemUserRotation ?? 0,
-      );
-      attemptedRelease = true;
-    } catch (e) {
-      _debugLog('Unable to restore system user_rotation: $e');
-    }
-    try {
-      await restoreAccelerometerRotation(
-        deviceId,
-        transportId: transportId,
-        enabled: record?.accelerometerRotation ?? true,
-      );
-      attemptedRelease = true;
-    } catch (e) {
-      _debugLog('Unable to restore accelerometer_rotation: $e');
     }
     try {
       await clearRotationReleaseLease(deviceId, transportId: transportId);
     } catch (e) {
       _debugLog('Unable to clear rotation release lease: $e');
     }
-    try {
-      await store.delete(deviceId);
-    } catch (e) {
-      _debugLog('Unable to delete rotation restore record: $e');
+    if (attemptedRelease) {
+      try {
+        await store.delete(deviceId);
+      } catch (e) {
+        _debugLog('Unable to delete rotation restore record: $e');
+      }
     }
 
     return attemptedRelease;
   }
 
+  Future<bool> hasPendingRotationRestoreRecord(String deviceId) async {
+    final store = _DeviceRotationRestoreStore(_paths);
+    try {
+      return await store.read(deviceId) != null;
+    } catch (e) {
+      _debugLog('Unable to inspect rotation restore record: $e');
+      return true;
+    }
+  }
+
   Future<bool> repairPendingRotationOverride(
     String deviceId, {
     int? transportId,
-  }) {
+  }) async {
+    if (!await hasPendingRotationRestoreRecord(deviceId)) {
+      return false;
+    }
     return releaseRotationRequest(deviceId, transportId: transportId);
   }
 

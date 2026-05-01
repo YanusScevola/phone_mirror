@@ -35,13 +35,17 @@ class PhoneMirrorScreen extends ConsumerWidget {
                   _RotationButton(
                     label: 'Left',
                     icon: Icons.rotate_left,
-                    onPressed: controller.rotateLeft,
+                    onPressed: state.isRotationRequestInFlight
+                        ? null
+                        : controller.rotateLeft,
                   ),
                   const SizedBox(width: 8),
                   _RotationButton(
                     label: 'Right',
                     icon: Icons.rotate_right,
-                    onPressed: controller.rotateRight,
+                    onPressed: state.isRotationRequestInFlight
+                        ? null
+                        : controller.rotateRight,
                   ),
                 ],
               ),
@@ -68,7 +72,7 @@ class _RotationButton extends StatelessWidget {
 
   final String label;
   final IconData icon;
-  final VoidCallback onPressed;
+  final VoidCallback? onPressed;
 
   @override
   Widget build(BuildContext context) {

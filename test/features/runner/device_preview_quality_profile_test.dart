@@ -143,11 +143,36 @@ mGlobalConfiguration={1.0 winConfig={ mDisplayRotation=ROTATION_2 mRotation=ROTA
 
       expect(commands, [
         ['shell', 'wm', 'user-rotation', 'free'],
-        ['shell', 'wm', 'fixed-to-user-rotation', 'disabled'],
+        ['shell', 'wm', 'fixed-to-user-rotation', 'default'],
         ['shell', 'wm', 'set-ignore-orientation-request', 'false'],
       ]);
       expect(flatCommands, isNot(contains('enabled')));
-      expect(flatCommands, isNot(contains('default')));
+      expect(flatCommands, isNot(contains('disabled')));
+    });
+
+    test('builds exact restore commands from captured rotation state', () {
+      final commands =
+          DeviceRotationWindowManagerCommands.restoreRotationRequest(
+            userRotation: const DeviceUserRotationSetting.locked(3),
+            fixedToUserRotation:
+                const DeviceFixedToUserRotationSetting.enabledIfNoAutoRotation(),
+            ignoreOrientationRequest: true,
+            systemUserRotation: 2,
+            accelerometerRotation: false,
+          );
+
+      expect(commands, [
+        ['shell', 'wm', 'user-rotation', 'lock', '3'],
+        [
+          'shell',
+          'wm',
+          'fixed-to-user-rotation',
+          'enabled_if_no_auto_rotation',
+        ],
+        ['shell', 'wm', 'set-ignore-orientation-request', 'true'],
+        ['shell', 'settings', 'put', 'system', 'user_rotation', '2'],
+        ['shell', 'settings', 'put', 'system', 'accelerometer_rotation', '0'],
+      ]);
     });
 
     test('builds guarded device-side release lease command', () {
@@ -155,8 +180,13 @@ mGlobalConfiguration={1.0 winConfig={ mDisplayRotation=ROTATION_2 mRotation=ROTA
           DeviceRotationWindowManagerCommands.renewRotationReleaseLease(
             token: 'lease-token-1',
             ttl: DevicePreviewService.rotationReleaseLeaseTtl,
-            restoreAccelerometerRotation: true,
-            restoreSystemUserRotation: 2,
+            restoreUserRotation: const DeviceUserRotationSetting.locked(2),
+            restoreFixedToUserRotation:
+                const DeviceFixedToUserRotationSetting.enabledIfNoAutoRotation(),
+            restoreIgnoreOrientationRequest: true,
+            restoreAccelerometerRotation: false,
+            restoreSystemUserRotation: 3,
+            restartWatchdog: true,
           );
       final script = command[3];
 
@@ -196,29 +226,80 @@ mGlobalConfiguration={1.0 winConfig={ mDisplayRotation=ROTATION_2 mRotation=ROTA
               .rotationReleaseSystemUserRotationPath,
         ),
       );
+      expect(
+        script,
+        contains(
+          DeviceRotationWindowManagerCommands.rotationReleaseUserRotationPath,
+        ),
+      );
+      expect(
+        script,
+        contains(
+          DeviceRotationWindowManagerCommands
+              .rotationReleaseFixedToUserRotationPath,
+        ),
+      );
+      expect(
+        script,
+        contains(
+          DeviceRotationWindowManagerCommands
+              .rotationReleaseIgnoreOrientationRequestPath,
+        ),
+      );
       expect(script, contains('write_file() {'));
       expect(script, contains('write_file "\$token_file" "\$token"'));
       expect(script, contains('write_file "\$deadline_file" "\$deadline"'));
-      expect(script, contains('write_file "\$pid_file" "\$!"'));
-      expect(script, contains('write_file "\$accelerometer_file" \'1\''));
+      expect(script, contains('write_file "\$pid_file" "\$token \$!"'));
+      expect(script, contains('write_file "\$user_rotation_file" \'lock 2\''));
       expect(
         script,
-        contains('write_file "\$system_user_rotation_file" \'2\''),
+        contains(
+          'write_file "\$fixed_to_user_rotation_file" '
+          '\'enabled_if_no_auto_rotation\'',
+        ),
+      );
+      expect(
+        script,
+        contains('write_file "\$ignore_orientation_request_file" \'true\''),
+      );
+      expect(script, contains('write_file "\$accelerometer_file" \'0\''));
+      expect(
+        script,
+        contains('write_file "\$system_user_rotation_file" \'3\''),
       );
       expect(script, isNot(contains('> "\$token_file"')));
       expect(script, isNot(contains('> "\$deadline_file"')));
       expect(script, contains('trap "" HUP'));
+      expect(script, contains('expected_token="\$1"'));
+      expect(script, contains('restart_watchdog=1'));
       expect(script, contains('now=\$(date +%s 2>/dev/null)'));
       expect(script, contains('deadline=\$((now + ttl))'));
       expect(script, contains('kill -0 "\$pid"'));
+      expect(script, contains('pid_token=\${pid_entry%% *}'));
+      expect(script, contains('kill "\$pid" 2>/dev/null || true'));
       expect(script, contains('nohup sh -c'));
       expect(
         script,
-        contains('if [ -z "\$current" ]; then release_rotation; exit 0; fi'),
+        contains('[ "\$current" = "\$expected_token" ] || exit 0'),
       );
       expect(script, contains('if [ "\$now" -ge "\$deadline" ]; then'));
       expect(script, contains('wm user-rotation free || true'));
-      expect(script, contains('wm fixed-to-user-rotation disabled || true'));
+      expect(script, contains('wm user-rotation lock "\$restore_user_value"'));
+      expect(
+        script,
+        contains(
+          'wm fixed-to-user-rotation '
+          '"\$restore_fixed_to_user_rotation"',
+        ),
+      );
+      expect(script, contains('wm fixed-to-user-rotation default || true'));
+      expect(
+        script,
+        contains(
+          'wm set-ignore-orientation-request '
+          '"\$restore_ignore_orientation_request"',
+        ),
+      );
       expect(script, contains('wm set-ignore-orientation-request false'));
       expect(
         script,
@@ -240,10 +321,11 @@ mGlobalConfiguration={1.0 winConfig={ mDisplayRotation=ROTATION_2 mRotation=ROTA
         script,
         contains(
           'rm -f "\$token_file" "\$deadline_file" "\$pid_file" '
-          '"\$accelerometer_file" "\$system_user_rotation_file"',
+          '"\$accelerometer_file" "\$system_user_rotation_file" '
+          '"\$user_rotation_file" "\$fixed_to_user_rotation_file" '
+          '"\$ignore_orientation_request_file"',
         ),
       );
-      expect(script, isNot(contains('user-rotation lock')));
     });
 
     test('builds foreground release guard command', () {
@@ -288,9 +370,30 @@ mGlobalConfiguration={1.0 winConfig={ mDisplayRotation=ROTATION_2 mRotation=ROTA
               .rotationReleaseSystemUserRotationPath,
         ),
       );
+      expect(
+        script,
+        contains(
+          DeviceRotationWindowManagerCommands.rotationReleaseUserRotationPath,
+        ),
+      );
+      expect(
+        script,
+        contains(
+          DeviceRotationWindowManagerCommands
+              .rotationReleaseFixedToUserRotationPath,
+        ),
+      );
+      expect(
+        script,
+        contains(
+          DeviceRotationWindowManagerCommands
+              .rotationReleaseIgnoreOrientationRequestPath,
+        ),
+      );
       expect(script, contains('trap release_rotation HUP INT TERM EXIT'));
       expect(script, contains('wm user-rotation free || true'));
-      expect(script, contains('wm fixed-to-user-rotation disabled || true'));
+      expect(script, contains('wm user-rotation lock "\$restore_user_value"'));
+      expect(script, contains('wm fixed-to-user-rotation default || true'));
       expect(script, contains('wm set-ignore-orientation-request false'));
       expect(
         script,
@@ -307,19 +410,17 @@ mGlobalConfiguration={1.0 winConfig={ mDisplayRotation=ROTATION_2 mRotation=ROTA
       expect(script, contains('write_file() {'));
       expect(script, contains('write_file "\$token_file" "\$token"'));
       expect(script, isNot(contains('> "\$token_file"')));
-      expect(
-        script,
-        contains('if [ "\$current" = "\$token" ] || [ -z "\$current" ]; then'),
-      );
+      expect(script, contains('if [ "\$current" = "\$token" ]; then'));
       expect(
         script,
         contains(
           'rm -f "\$token_file" "\$deadline_file" "\$pid_file" '
-          '"\$accelerometer_file" "\$system_user_rotation_file"',
+          '"\$accelerometer_file" "\$system_user_rotation_file" '
+          '"\$user_rotation_file" "\$fixed_to_user_rotation_file" '
+          '"\$ignore_orientation_request_file"',
         ),
       );
       expect(script, contains('[ "\$current" = "\$token" ] || exit 0'));
-      expect(script, isNot(contains('user-rotation lock')));
       expect(script, isNot(contains('nohup')));
     });
 
@@ -335,6 +436,11 @@ mGlobalConfiguration={1.0 winConfig={ mDisplayRotation=ROTATION_2 mRotation=ROTA
             .rotationReleaseAccelerometerRotationPath,
         DeviceRotationWindowManagerCommands
             .rotationReleaseSystemUserRotationPath,
+        DeviceRotationWindowManagerCommands.rotationReleaseUserRotationPath,
+        DeviceRotationWindowManagerCommands
+            .rotationReleaseFixedToUserRotationPath,
+        DeviceRotationWindowManagerCommands
+            .rotationReleaseIgnoreOrientationRequestPath,
       ]);
     });
   });
@@ -379,6 +485,12 @@ mGlobalConfiguration={1.0 winConfig={ mDisplayRotation=ROTATION_2 mRotation=ROTA
         DeviceFixedToUserRotationSetting.parse('default\n').mode,
         DeviceFixedToUserRotationMode.systemDefault,
       );
+      expect(
+        DeviceFixedToUserRotationSetting.parse(
+          'enabled_if_no_auto_rotation\n',
+        ).mode,
+        DeviceFixedToUserRotationMode.enabledIfNoAutoRotation,
+      );
     });
 
     test('builds adb fixed-to-user-rotation restore args', () {
@@ -396,6 +508,11 @@ mGlobalConfiguration={1.0 winConfig={ mDisplayRotation=ROTATION_2 mRotation=ROTA
         const DeviceFixedToUserRotationSetting.systemDefault()
             .toAdbFixedToUserRotationArg(),
         'default',
+      );
+      expect(
+        const DeviceFixedToUserRotationSetting.enabledIfNoAutoRotation()
+            .toAdbFixedToUserRotationArg(),
+        'enabled_if_no_auto_rotation',
       );
     });
   });
@@ -456,7 +573,8 @@ mGlobalConfiguration={1.0 winConfig={ mDisplayRotation=ROTATION_2 mRotation=ROTA
         deviceId: 'device:serial/one',
         capturedAt: DateTime.utc(2026, 4, 30, 10, 15),
         userRotation: const DeviceUserRotationSetting.locked(1),
-        fixedToUserRotation: const DeviceFixedToUserRotationSetting.disabled(),
+        fixedToUserRotation:
+            const DeviceFixedToUserRotationSetting.enabledIfNoAutoRotation(),
         ignoreOrientationRequest: true,
         accelerometerRotation: true,
         systemUserRotation: 2,
@@ -470,7 +588,7 @@ mGlobalConfiguration={1.0 winConfig={ mDisplayRotation=ROTATION_2 mRotation=ROTA
       expect(restored.userRotation?.rotation, 1);
       expect(
         restored.fixedToUserRotation?.mode,
-        DeviceFixedToUserRotationMode.disabled,
+        DeviceFixedToUserRotationMode.enabledIfNoAutoRotation,
       );
       expect(restored.ignoreOrientationRequest, isTrue);
       expect(restored.accelerometerRotation, isTrue);
